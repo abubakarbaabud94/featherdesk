@@ -30,6 +30,8 @@ lighter than RustDesk.
 - Every session requires an explicit **Allow** click on the client. No exceptions.
 - Controller logs in with GitHub. Anyone with a GitHub account may use the public server.
 - Direct peer-to-peer connection first; relay through the server only as fallback.
+- Works on networks that block UDP: a **TCP/TLS relay on port 443** is part of v1
+  (owner's decision, 2026-12-07).
 - End-to-end encrypted: the server (even when relaying) cannot see the screen or input.
 - Self-hostable server: one binary + one config file, documented.
 - Open source, English README/docs, dual license MIT OR Apache-2.0.
@@ -53,9 +55,6 @@ These are targets to measure against, not promises. Exe size target: client ≤ 
 - File transfer, audio, chat, remote printing, session recording, address book.
 - Multi-monitor beyond "pick which monitor to view" (one at a time).
 - Clipboard sync (candidate for v1.1).
-- Networks that block UDP. v1 is UDP-only (direct and relay); this is a documented
-  limitation. A TCP/TLS-on-443 relay fallback is planned for after v1, so the relay and
-  session layers should not assume UDP more than they must. *(Owner delegated; designer's call.)*
 - Controlling the UAC secure desktop. When the client triggers "Run as administrator",
   the client user clicks the UAC prompt themselves. Documented limitation.
 
@@ -106,7 +105,14 @@ One Cargo workspace. `client` and `controller` are separate exes so the client s
 4. Client shows the request: avatar + `@login`, warning text, **Allow** / **Deny** /
    **Report**. Nothing happens until Allow.
 5. On Allow: server exchanges candidate addresses; both sides attempt UDP hole punching.
-   If no direct path in ~3 s, both connect via the server's UDP relay.
+   If no direct path in ~3 s, both connect via the server's UDP relay. If UDP is
+   blocked or unusable on either side, both connect via the server's **TCP/TLS relay
+   on port 443**. Order: direct UDP → UDP relay → TCP 443 relay.
+   Over TCP, QUIC cannot be used as-is: the session layer sits behind a transport trait,
+   and on the TCP path the peers run an end-to-end TLS 1.3 (or Noise) channel inside the
+   relayed byte pipe, authenticated by the same PAKE key, so the relay still sees only
+   ciphertext. Video over TCP must avoid head-of-line lag: sender drops stale frames when
+   the send buffer backs up and lowers bitrate. Details are the builder's call.
 6. Controller and client run a **QUIC** connection end-to-end over whichever path
    (the relay forwards opaque UDP datagrams). Peer authentication: the key from the
    step-3 PAKE (e.g. SPAKE2) binds both QUIC certificate fingerprints, so the server
@@ -153,7 +159,9 @@ One Cargo workspace. `client` and `controller` are separate exes so the client s
 ### 6.4 Server
 
 - Rust, tokio. HTTPS API (axum or similar) for login/session tokens/reports; a UDP
-  socket (or QUIC) for rendezvous signalling and relay.
+  socket (or QUIC) for rendezvous signalling and UDP relay, and a TCP/TLS listener on
+  port 443 for the TCP relay (and signalling when UDP is blocked). The HTTPS API and
+  the TCP relay may share port 443 (builder's call).
 - Login: verifies a GitHub token via `GET https://api.github.com/user`, records
   GitHub numeric id, login, created_at, avatar URL. Issues its own token.
 - Storage: SQLite (users, blocks, reports, daily usage). One file.
@@ -205,5 +213,6 @@ All limits configurable in the server TOML; defaults are the builder's call with
 Crate choices (windows-rs vs winapi, quinn, spake2 variant), exact wire format, code
 format, bitrate/frame-rate control algorithm, hole-punching details, relay protocol,
 logging, how UI strings are localized, CI setup, milestone order (suggested:
-loopback screen view → input → server + GitHub login → NAT traversal → relay →
+loopback screen view → input → server + GitHub login → NAT traversal → UDP relay →
+TCP 443 relay →
 safeguards → polish).

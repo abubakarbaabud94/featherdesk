@@ -45,6 +45,8 @@ pub trait Encoder {
     fn encode(&mut self, input: &Self::Input, ts_us: u64, force_keyframe: bool)
     -> Result<Option<EncodedFrame>, PlatformError>;
     fn reconfigure(&mut self, size: Size) -> Result<(), PlatformError>;
+    /// Output that became ready after `encode` returned (async encoders), if any.
+    fn poll(&mut self) -> Result<Option<EncodedFrame>, PlatformError>;
 }
 
 pub trait Decoder {

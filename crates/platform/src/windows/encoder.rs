@@ -312,6 +312,11 @@ impl Encoder for MfEncoder {
         Ok(self.out.pop_front())
     }
 
+    fn poll(&mut self) -> Result<Option<EncodedFrame>, PlatformError> {
+        self.pump()?;
+        Ok(self.out.pop_front())
+    }
+
     fn reconfigure(&mut self, size: Size) -> Result<(), PlatformError> {
         *self = MfEncoder::new(&self.dev, size, self.bitrate, self.allow_hardware)?;
         Ok(())

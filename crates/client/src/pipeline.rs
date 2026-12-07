@@ -12,14 +12,19 @@ pub enum PipelineOut {
 pub struct Pipeline<C: Capturer, E: Encoder<Input = C::Frame>> {
     capturer: C,
     encoder: E,
+    /// Last captured picture, re-encoded when a keyframe is wanted but the screen is still.
+    last: Option<C::Frame>,
     next_seq: u64,
     keyframe_pending: bool,
     config_pending: bool,
 }
 
-impl<C: Capturer, E: Encoder<Input = C::Frame>> Pipeline<C, E> {
+impl<C: Capturer, E: Encoder<Input = C::Frame>> Pipeline<C, E>
+where
+    C::Frame: Clone,
+{
     pub fn new(capturer: C, encoder: E) -> Self {
-        Pipeline { capturer, encoder, next_seq: 0, keyframe_pending: true, config_pending: true }
+        Pipeline { capturer, encoder, last: None, next_seq: 0, keyframe_pending: true, config_pending: true }
     }
 
     pub fn request_keyframe(&mut self) {
@@ -34,22 +39,40 @@ impl<C: Capturer, E: Encoder<Input = C::Frame>> Pipeline<C, E> {
             return Ok(Some(PipelineOut::Config(self.capturer.size())));
         }
         match self.capturer.next(timeout_ms)? {
-            CaptureEvent::Timeout => Ok(None),
+            CaptureEvent::Timeout => {
+                // Output an async encoder finished late comes first.
+                if let Some(e) = self.encoder.poll()? {
+                    return Ok(Some(self.emit(e)));
+                }
+                // A keyframe was asked for but nothing changed: re-send the last picture.
+                match self.last.clone() {
+                    Some(f) if self.keyframe_pending => self.encode(&f, ts_us),
+                    _ => Ok(None),
+                }
+            }
             CaptureEvent::Reset(size) => {
                 self.encoder.reconfigure(size)?;
                 self.keyframe_pending = true;
+                self.last = None;
                 Ok(Some(PipelineOut::Config(size)))
             }
             CaptureEvent::Frame(f) => {
-                let force = std::mem::take(&mut self.keyframe_pending);
-                let Some(e) = self.encoder.encode(&f, ts_us, force)? else {
-                    return Ok(None);
-                };
-                let seq = self.next_seq;
-                self.next_seq += 1;
-                Ok(Some(PipelineOut::Frame(VideoFrame { seq, ts_us: e.ts_us, keyframe: e.keyframe, data: e.data })))
+                let out = self.encode(&f, ts_us);
+                self.last = Some(f);
+                out
             }
         }
+    }
+
+    fn encode(&mut self, f: &C::Frame, ts_us: u64) -> Result<Option<PipelineOut>, PlatformError> {
+        let force = std::mem::take(&mut self.keyframe_pending);
+        Ok(self.encoder.encode(f, ts_us, force)?.map(|e| self.emit(e)))
+    }
+
+    fn emit(&mut self, e: featherdesk_platform::EncodedFrame) -> PipelineOut {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        PipelineOut::Frame(VideoFrame { seq, ts_us: e.ts_us, keyframe: e.keyframe, data: e.data })
     }
 
     #[cfg(test)]
@@ -90,13 +113,24 @@ mod tests {
     struct FakeEncoder {
         forced: Vec<bool>,
         reconfigured: Vec<Size>,
+        /// When set, output is only available from `poll` (a late async encoder).
+        lag: bool,
+        late: VecDeque<EncodedFrame>,
     }
 
     impl Encoder for FakeEncoder {
         type Input = u32;
         fn encode(&mut self, input: &u32, ts_us: u64, force_keyframe: bool) -> Result<Option<EncodedFrame>, PlatformError> {
             self.forced.push(force_keyframe);
-            Ok(Some(EncodedFrame { data: vec![*input as u8], keyframe: force_keyframe, ts_us }))
+            let out = EncodedFrame { data: vec![*input as u8], keyframe: force_keyframe, ts_us };
+            if self.lag {
+                self.late.push_back(out);
+                return Ok(None);
+            }
+            Ok(Some(out))
+        }
+        fn poll(&mut self) -> Result<Option<EncodedFrame>, PlatformError> {
+            Ok(self.late.pop_front())
         }
         fn reconfigure(&mut self, size: Size) -> Result<(), PlatformError> {
             self.reconfigured.push(size);
@@ -172,5 +206,33 @@ mod tests {
         p.request_keyframe();
         assert!(frame(p.step(10, 3).unwrap()).keyframe);
         assert!(!frame(p.step(10, 4).unwrap()).keyframe);
+    }
+
+    #[test]
+    fn still_screen_keyframe_request_reencodes_last() {
+        let mut p = pipeline(vec![CaptureEvent::Frame(7), CaptureEvent::Timeout]);
+        p.step(10, 0).unwrap(); // Config
+        frame(p.step(10, 1).unwrap()); // initial keyframe
+        p.request_keyframe();
+        // Nothing changes on screen, but a keyframe was asked for: re-send the last picture.
+        let f = frame(p.step(10, 2).unwrap());
+        assert!(f.keyframe);
+        assert_eq!(f.data, vec![7]);
+        assert_eq!(f.seq, 1);
+        // Asked once, answered once.
+        assert!(p.step(10, 3).unwrap().is_none());
+    }
+
+    #[test]
+    fn late_output_drained_on_timeout() {
+        let mut p = Pipeline::new(
+            FakeCapturer { size: FULL, script: vec![CaptureEvent::Frame(1), CaptureEvent::Timeout].into() },
+            FakeEncoder { lag: true, ..Default::default() },
+        );
+        p.step(10, 0).unwrap(); // Config
+        assert!(p.step(10, 1).unwrap().is_none()); // encoder still busy
+        let f = frame(p.step(10, 2).unwrap()); // screen still, late output arrives
+        assert!(f.keyframe);
+        assert_eq!(f.seq, 0);
     }
 }

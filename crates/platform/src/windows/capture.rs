@@ -1,0 +1,145 @@
+use std::time::{Duration, Instant};
+
+use windows::Win32::Graphics::Direct3D11::{D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, ID3D11Texture2D};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_NV12,
+};
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIDevice, IDXGIOutput1,
+    IDXGIOutputDuplication, IDXGIResource,
+};
+use windows::core::Interface;
+
+use super::vp::{VideoProcessor, texture};
+use super::{D3DDevice, GpuFrame};
+use crate::{CaptureEvent, Capturer, MAX_ENCODE_SIZE, PlatformError, Size, encode_size};
+
+/// How many NV12 output textures rotate. A consumer may still hold the previous
+/// frame (an async hardware encoder does) while the next one is written.
+const RING: usize = 3;
+/// While the desktop is unavailable (lock screen, UAC prompt, display mode
+/// change) duplication is retried at most this often; meanwhile `next` reports
+/// `Timeout`, so the picture freezes instead of the session ending.
+const RETRY_EVERY: Duration = Duration::from_millis(250);
+
+/// Captures one monitor with DXGI Desktop Duplication and hands out NV12 frames
+/// scaled to the encode size, converted on the GPU.
+pub struct DxgiCapturer {
+    dev: D3DDevice,
+    monitor: u32,
+    /// None while the desktop is unavailable.
+    st: Option<State>,
+    size: Size,
+    last_try: Instant,
+}
+
+struct State {
+    dup: IDXGIOutputDuplication,
+    size: Size,
+    bgra: ID3D11Texture2D,
+    ring: Vec<ID3D11Texture2D>,
+    next: usize,
+    vp: VideoProcessor,
+    holding: bool,
+}
+
+impl DxgiCapturer {
+    pub fn new(dev: &D3DDevice, monitor: u32) -> Result<DxgiCapturer, PlatformError> {
+        let st = State::new(dev, monitor)?;
+        let size = st.size;
+        Ok(DxgiCapturer { dev: dev.clone(), monitor, st: Some(st), size, last_try: Instant::now() })
+    }
+
+    /// Tries to get the desktop back. `Reset` on success, `Timeout` otherwise.
+    fn retry(&mut self, timeout_ms: u32) -> CaptureEvent<GpuFrame> {
+        let wait = RETRY_EVERY.saturating_sub(self.last_try.elapsed());
+        std::thread::sleep(wait.min(Duration::from_millis(timeout_ms as u64)));
+        if self.last_try.elapsed() < RETRY_EVERY {
+            return CaptureEvent::Timeout;
+        }
+        self.last_try = Instant::now();
+        match State::new(&self.dev, self.monitor) {
+            Ok(st) => {
+                self.size = st.size;
+                self.st = Some(st);
+                log::info!("desktop available again at {:?}", self.size);
+                CaptureEvent::Reset(self.size)
+            }
+            Err(e) => {
+                log::debug!("desktop still unavailable: {e}");
+                CaptureEvent::Timeout
+            }
+        }
+    }
+}
+
+impl State {
+    fn new(dev: &D3DDevice, monitor: u32) -> Result<State, PlatformError> {
+        unsafe {
+            let dxgi: IDXGIDevice = dev.device.cast()?;
+            let output: IDXGIOutput1 = dxgi.GetAdapter()?.EnumOutputs(monitor)?.cast()?;
+            let dup = output.DuplicateOutput(&dev.device)?;
+            let mode = dup.GetDesc().ModeDesc;
+            let native = Size { width: mode.Width, height: mode.Height };
+            let size = encode_size(native, MAX_ENCODE_SIZE);
+            let bgra = texture(dev, native, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE)?;
+            let ring = (0..RING)
+                .map(|_| texture(dev, size, DXGI_FORMAT_NV12, D3D11_BIND_RENDER_TARGET))
+                .collect::<Result<Vec<_>, _>>()?;
+            let vp = VideoProcessor::new(
+                dev,
+                native,
+                size,
+                DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+            )?;
+            Ok(State { dup, size, bgra, ring, next: 0, vp, holding: false })
+        }
+    }
+}
+
+impl Capturer for DxgiCapturer {
+    type Frame = GpuFrame;
+
+    fn size(&self) -> Size {
+        self.size
+    }
+
+    fn next(&mut self, timeout_ms: u32) -> Result<CaptureEvent<GpuFrame>, PlatformError> {
+        let Some(st) = self.st.as_mut() else {
+            return Ok(self.retry(timeout_ms));
+        };
+        unsafe {
+            if st.holding {
+                let _ = st.dup.ReleaseFrame();
+                st.holding = false;
+            }
+            let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut res: Option<IDXGIResource> = None;
+            match st.dup.AcquireNextFrame(timeout_ms, &mut info, &mut res) {
+                Ok(()) => st.holding = true,
+                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(CaptureEvent::Timeout),
+                Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
+                    log::info!("display access lost (mode change, lock screen or UAC)");
+                    self.st = None;
+                    self.last_try = Instant::now() - RETRY_EVERY;
+                    return Ok(self.retry(timeout_ms));
+                }
+                Err(e) => return Err(e.into()),
+            }
+            // Only the mouse moved: the image is unchanged.
+            if info.LastPresentTime == 0 {
+                return Ok(CaptureEvent::Timeout);
+            }
+            let desktop: ID3D11Texture2D = res.ok_or_else(|| PlatformError::Os("no desktop resource".into()))?.cast()?;
+            self.dev.context.CopyResource(&st.bgra, &desktop);
+            let out = st.ring[st.next].clone();
+            st.next = (st.next + 1) % RING;
+            st.vp.blt(&st.bgra, &out, None)?;
+            let _ = st.dup.ReleaseFrame();
+            st.holding = false;
+            Ok(CaptureEvent::Frame(GpuFrame { texture: out, size: st.size }))
+        }
+    }
+}

@@ -126,7 +126,7 @@
   pub fn encode_size(native: Size, max: Size) -> Size;  // fit inside max, keep aspect, round each side DOWN to even, never upscale
   #[derive(thiserror::Error, Debug)] pub enum PlatformError { #[error("display access lost")] AccessLost, #[error("no H.264 encoder available")] NoEncoder, #[error("no H.264 decoder available")] NoDecoder, #[error("{0}")] Os(String) }
   pub enum CaptureEvent<F> { Frame(F), Timeout, Reset(Size) }   // Reset carries the NEW encode size
-  pub trait Capturer { type Frame; fn size(&self) -> Size;   // current encode size fn next(&mut self, timeout_ms: u32) -> Result<CaptureEvent<Self::Frame>, PlatformError>; }
+  pub trait Capturer { type Frame; fn size(&self) -> Size; /* current encode size */ fn next(&mut self, timeout_ms: u32) -> Result<CaptureEvent<Self::Frame>, PlatformError>; }
   pub struct EncodedFrame { pub data: Vec<u8>, pub keyframe: bool, pub ts_us: u64 }
   pub trait Encoder { type Input; fn encode(&mut self, input: &Self::Input, ts_us: u64, force_keyframe: bool) -> Result<Option<EncodedFrame>, PlatformError>; fn reconfigure(&mut self, size: Size) -> Result<(), PlatformError>; }
   pub trait Decoder { type Output; fn decode(&mut self, annexb: &[u8], ts_us: u64) -> Result<Option<Self::Output>, PlatformError>; }

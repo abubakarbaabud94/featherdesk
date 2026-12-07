@@ -1,0 +1,12 @@
+[package]
+name = "featherdesk-proto"
+description = "featherdesk wire messages and framing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }
+serde = { version = "1.0.229", features = ["derive"] }
+thiserror = "2.0.21"

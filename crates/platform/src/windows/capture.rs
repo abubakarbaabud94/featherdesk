@@ -13,7 +13,7 @@ use windows::core::Interface;
 
 use super::vp::{VideoProcessor, texture};
 use super::{D3DDevice, GpuFrame};
-use crate::{CaptureEvent, Capturer, MAX_ENCODE_SIZE, PlatformError, Size, encode_size};
+use crate::{CaptureEvent, Capturer, MAX_ENCODE_SIZE, PlatformError, Rotation, Size, encode_size, oriented};
 
 /// How many NV12 output textures rotate. A consumer may still hold the previous
 /// frame (an async hardware encoder does) while the next one is written.
@@ -80,9 +80,10 @@ impl State {
             let dxgi: IDXGIDevice = dev.device.cast()?;
             let output: IDXGIOutput1 = dxgi.GetAdapter()?.EnumOutputs(monitor)?.cast()?;
             let dup = output.DuplicateOutput(&dev.device)?;
-            let mode = dup.GetDesc().ModeDesc;
-            let native = Size { width: mode.Width, height: mode.Height };
-            let size = encode_size(native, MAX_ENCODE_SIZE);
+            let desc = dup.GetDesc();
+            let native = Size { width: desc.ModeDesc.Width, height: desc.ModeDesc.Height };
+            let rotation = Rotation::from_dxgi(desc.Rotation.0);
+            let size = encode_size(oriented(native, rotation), MAX_ENCODE_SIZE);
             let bgra = texture(dev, native, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE)?;
             let ring = (0..RING)
                 .map(|_| texture(dev, size, DXGI_FORMAT_NV12, D3D11_BIND_RENDER_TARGET))
@@ -94,6 +95,7 @@ impl State {
                 DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
                 DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
             )?;
+            vp.set_rotation(rotation);
             Ok(State { dup, size, bgra, ring, next: 0, vp, holding: false })
         }
     }

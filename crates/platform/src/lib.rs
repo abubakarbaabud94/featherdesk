@@ -5,7 +5,7 @@ mod geometry;
 #[cfg(windows)]
 pub mod windows;
 
-pub use geometry::{MAX_ENCODE_SIZE, Size, encode_size};
+pub use geometry::{MAX_ENCODE_SIZE, Rotation, Size, encode_size, oriented};
 
 #[derive(thiserror::Error, Debug)]
 pub enum PlatformError {

@@ -53,6 +53,19 @@ impl VideoProcessor {
         }
     }
 
+    /// Turns the input clockwise before scaling (for rotated monitors).
+    pub(crate) fn set_rotation(&self, rotation: crate::Rotation) {
+        let r = match rotation {
+            crate::Rotation::None => D3D11_VIDEO_PROCESSOR_ROTATION_IDENTITY,
+            crate::Rotation::Cw90 => D3D11_VIDEO_PROCESSOR_ROTATION_90,
+            crate::Rotation::Cw180 => D3D11_VIDEO_PROCESSOR_ROTATION_180,
+            crate::Rotation::Cw270 => D3D11_VIDEO_PROCESSOR_ROTATION_270,
+        };
+        unsafe {
+            self.vctx.VideoProcessorSetStreamRotation(&self.processor, 0, r != D3D11_VIDEO_PROCESSOR_ROTATION_IDENTITY, r);
+        }
+    }
+
     /// Draws all of `input` into `dest` (a rectangle of `output`; whole output if None).
     /// Pixels of `output` outside `dest` are filled with the background (black).
     pub(crate) fn blt(

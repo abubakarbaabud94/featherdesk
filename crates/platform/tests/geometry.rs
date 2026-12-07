@@ -30,3 +30,24 @@ fn uhd_downscaled() {
 fn portrait() {
     assert_eq!(encode_size(s(1080, 1920), MAX), s(606, 1080));
 }
+
+// Review fix: rotated monitors. Desktop Duplication returns the unrotated image
+// plus a rotation; the picture we send must be upright.
+use featherdesk_platform::{Rotation, oriented};
+
+#[test]
+fn rotation_from_dxgi_values() {
+    assert_eq!(Rotation::from_dxgi(1), Rotation::None); // IDENTITY
+    assert_eq!(Rotation::from_dxgi(2), Rotation::Cw90); // ROTATE90
+    assert_eq!(Rotation::from_dxgi(3), Rotation::Cw180); // ROTATE180
+    assert_eq!(Rotation::from_dxgi(4), Rotation::Cw270); // ROTATE270
+    assert_eq!(Rotation::from_dxgi(0), Rotation::None); // UNSPECIFIED
+}
+
+#[test]
+fn portrait_monitor_is_upright() {
+    assert_eq!(oriented(s(1920, 1080), Rotation::Cw90), s(1080, 1920));
+    assert_eq!(oriented(s(1920, 1080), Rotation::Cw270), s(1080, 1920));
+    assert_eq!(oriented(s(1920, 1080), Rotation::Cw180), s(1920, 1080));
+    assert_eq!(oriented(s(1920, 1080), Rotation::None), s(1920, 1080));
+}

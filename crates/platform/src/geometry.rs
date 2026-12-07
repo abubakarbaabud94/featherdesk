@@ -21,3 +21,32 @@ pub fn encode_size(native: Size, max: Size) -> Size {
     };
     Size { width: (w as u32) & !1, height: (h as u32) & !1 }
 }
+
+/// How a monitor is turned, clockwise, as Desktop Duplication reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rotation {
+    None,
+    Cw90,
+    Cw180,
+    Cw270,
+}
+
+impl Rotation {
+    /// From a `DXGI_MODE_ROTATION` value (0 unspecified, 1 identity, 2/3/4 = 90/180/270).
+    pub fn from_dxgi(v: i32) -> Rotation {
+        match v {
+            2 => Rotation::Cw90,
+            3 => Rotation::Cw180,
+            4 => Rotation::Cw270,
+            _ => Rotation::None,
+        }
+    }
+}
+
+/// The upright size of a duplicated image of `native` (unrotated) pixels.
+pub fn oriented(native: Size, rotation: Rotation) -> Size {
+    match rotation {
+        Rotation::Cw90 | Rotation::Cw270 => Size { width: native.height, height: native.width },
+        Rotation::None | Rotation::Cw180 => native,
+    }
+}

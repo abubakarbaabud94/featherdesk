@@ -1,10 +1,13 @@
 //! Windows implementations: D3D11, DXGI Desktop Duplication, Media Foundation.
 
 mod capture;
+mod encoder;
+mod mf;
 mod device;
 mod vp;
 
 pub use capture::DxgiCapturer;
+pub use encoder::{EncoderKind, MfEncoder, solid_nv12};
 pub use device::{D3DDevice, GpuFrame};
 
 use crate::PlatformError;

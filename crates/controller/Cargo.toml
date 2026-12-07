@@ -1,0 +1,21 @@
+[package]
+name = "featherdesk-controller"
+description = "featherdesk: the helper's app that shows and controls a remote screen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "featherdesk"
+path = "src/main.rs"
+
+[dependencies]
+featherdesk-proto = { path = "../proto" }
+featherdesk-net = { path = "../net" }
+featherdesk-platform = { path = "../platform" }
+anyhow = "1.0.105"
+log = "0.4.35"
+env_logger = { version = "0.11.12", default-features = false }
+tokio = { version = "1.54.1", features = ["rt", "macros", "sync", "time"] }
+windows = { version = "0.101.0", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader"] }

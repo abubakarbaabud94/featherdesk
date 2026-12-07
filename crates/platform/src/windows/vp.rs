@@ -46,6 +46,9 @@ impl VideoProcessor {
             vctx.VideoProcessorSetOutputColorSpace1(&processor, out_cs);
             // No automatic processing (denoise, edge enhancement...): it costs GPU time.
             vctx.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+            // Letterbox bars are black (YCbCr=false: the color is given as RGBA).
+            let black = D3D11_VIDEO_COLOR { Anonymous: D3D11_VIDEO_COLOR_0 { RGBA: D3D11_VIDEO_COLOR_RGBA { R: 0.0, G: 0.0, B: 0.0, A: 1.0 } } };
+            vctx.VideoProcessorSetOutputBackgroundColor(&processor, false, &black);
             Ok(VideoProcessor { vdev, vctx, enumerator, processor })
         }
     }

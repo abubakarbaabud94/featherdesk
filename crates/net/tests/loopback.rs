@@ -121,3 +121,93 @@ async fn peer_vanishes_detected() {
     let inner = res.expect("controller did not notice the vanished peer");
     assert!(matches!(inner, Err(_) | Ok(None)));
 }
+
+/// Review fix: a `recv_frame` future that is dropped mid-read (it lost a
+/// `select!` race) must not lose the frame.
+#[tokio::test(flavor = "current_thread")]
+async fn recv_frame_is_cancel_safe() {
+    let id = Identity::generate();
+    let listener = Listener::bind(any_local(), &id).unwrap();
+    let addr = listener.local_addr();
+    let fp = id.fingerprint();
+
+    let sender = async {
+        let s = listener.accept().await.unwrap();
+        for seq in 0..20u64 {
+            let f = VideoFrame { seq, ts_us: 0, keyframe: false, data: vec![seq as u8; 200_000] };
+            s.send_frame(&f).await.unwrap();
+        }
+        s
+    };
+    let receiver = async {
+        let c = connect(addr, fp).await.unwrap();
+        let mut got = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while got.len() < 20 {
+            assert!(tokio::time::Instant::now() < deadline, "frames lost: got {} of 20", got.len());
+            // Cancel the read very often, as a select! race would.
+            if let Ok(f) = tokio::time::timeout(Duration::from_micros(200), c.recv_frame()).await {
+                got.push(f.unwrap().unwrap());
+            }
+        }
+        (c, got)
+    };
+    let (_s, (_c, mut got)) = tokio::join!(sender, receiver);
+    got.sort_by_key(|f| f.seq);
+    for (i, f) in got.iter().enumerate() {
+        assert_eq!(f.seq, i as u64);
+        assert_eq!(f.data, vec![i as u8; 200_000]);
+    }
+}
+
+/// Review fix: `shutdown` delivers the close to the peer even when the
+/// caller's runtime ends right after, so the peer sees a clean end (None).
+#[tokio::test(flavor = "current_thread")]
+async fn shutdown_reaches_peer() {
+    let id = Identity::generate();
+    let listener = Listener::bind(any_local(), &id).unwrap();
+    let addr = listener.local_addr();
+    let fp = id.fingerprint();
+
+    let controller = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let c = connect(addr, fp).await.unwrap();
+            c.shutdown("bye").await;
+        });
+        drop(rt);
+    });
+    let client = listener.accept().await.unwrap();
+    tokio::task::spawn_blocking(move || controller.join().unwrap()).await.unwrap();
+    let res = tokio::time::timeout(Duration::from_secs(3), client.recv()).await;
+    let msg = res.expect("peer did not see the close within 3 s");
+    assert!(matches!(msg, Ok(None)), "expected a clean end, got {msg:?}");
+}
+
+/// Review fix: a receiver that stops reading must stall the sender after a
+/// few frames, so a slow link drops frames instead of queueing seconds of video.
+#[tokio::test(flavor = "current_thread")]
+async fn sender_is_backpressured() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let id = Identity::generate();
+    let listener = Listener::bind(any_local(), &id).unwrap();
+    let addr = listener.local_addr();
+    let fp = id.fingerprint();
+    let sent = Arc::new(AtomicUsize::new(0));
+
+    let (server, controller) = tokio::join!(listener.accept(), connect(addr, fp));
+    let (server, _controller) = (server.unwrap(), controller.unwrap()); // controller never reads frames
+    let counter = sent.clone();
+    let sending = async move {
+        for seq in 0..50u64 {
+            let f = VideoFrame { seq, ts_us: 0, keyframe: false, data: vec![0; 50_000] };
+            server.send_frame(&f).await.unwrap();
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(1), sending).await;
+    let n = sent.load(Ordering::SeqCst);
+    assert!(n <= MAX_FRAMES_IN_FLIGHT as usize, "sender queued {n} frames without the receiver reading");
+}

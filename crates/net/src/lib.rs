@@ -17,6 +17,8 @@ pub use identity::{BadFingerprint, Fingerprint, Identity};
 pub use session::Session;
 
 pub const ALPN: &[u8] = b"featherdesk/1";
+/// Video frames a sender may have unread by the peer; more makes `send_frame` wait.
+pub const MAX_FRAMES_IN_FLIGHT: u32 = 2;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 const KEEP_ALIVE: Duration = Duration::from_secs(3);
 
@@ -47,6 +49,10 @@ fn transport() -> Arc<quinn::TransportConfig> {
     let mut t = quinn::TransportConfig::default();
     t.max_idle_timeout(Some(IDLE_TIMEOUT.try_into().expect("10 s fits a VarInt")));
     t.keep_alive_interval(Some(KEEP_ALIVE));
+    // Backpressure: the peer may have only this many frame streams open towards us,
+    // so a slow link makes `send_frame` wait (and the sender drop frames) instead of
+    // queueing seconds of video in send buffers.
+    t.max_concurrent_uni_streams(MAX_FRAMES_IN_FLIGHT.into());
     Arc::new(t)
 }
 
@@ -83,7 +89,7 @@ impl Listener {
     pub async fn accept(&self) -> Result<Session, NetError> {
         let incoming = self.endpoint.accept().await.ok_or_else(|| NetError::Closed("listener closed".into()))?;
         let conn = incoming.await.map_err(session::conn_err)?;
-        Session::accept(conn).await
+        Session::accept(self.endpoint.clone(), conn).await
     }
 }
 
@@ -110,5 +116,5 @@ pub async fn connect(addr: SocketAddr, expected: Fingerprint) -> Result<Session,
         Err(_) if mismatched.load(Ordering::SeqCst) => return Err(NetError::FingerprintMismatch),
         Err(e) => return Err(session::conn_err(e)),
     };
-    Session::open(conn).await
+    Session::open(endpoint, conn).await
 }

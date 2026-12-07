@@ -201,8 +201,12 @@ async fn network(
                     }
                 }
                 Some(Command::Close) | None => {
-                    let _ = session.send(&Message::Bye { reason: "controller closed".into() }).await;
-                    session.close("bye");
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(1),
+                        session.send(&Message::Bye { reason: "controller closed".into() }),
+                    )
+                    .await;
+                    session.shutdown("bye").await;
                     return None;
                 }
             },

@@ -76,9 +76,13 @@ async fn serve(addr: SocketAddr) -> Result<()> {
 
     let result = stream(&session, &mut rx, &want_key).await;
     stop.store(true, Ordering::SeqCst);
-    session.close("client closing");
     drop(rx);
-    let cap = capture.join().unwrap_or_else(|_| Err(anyhow::anyhow!("capture thread panicked")));
+    // Tell the controller (and wait until it was told) before this process exits.
+    session.shutdown("client closing").await;
+    let cap = tokio::task::spawn_blocking(move || capture.join())
+        .await
+        .map_err(|e| anyhow::anyhow!("capture thread: {e}"))?
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("capture thread panicked")));
     result.and(cap)
 }
 

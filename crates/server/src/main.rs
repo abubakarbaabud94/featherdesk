@@ -1,10 +1,14 @@
 //! `featherdesk-server --config <file>`
 
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
-use featherdesk_net::Identity;
+use featherdesk_net::{Identity, SignalListener};
 use featherdesk_server::config::Config;
+use featherdesk_server::github::GitHub;
+use featherdesk_server::rendezvous::serve_on;
+use featherdesk_server::store::Store;
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -47,6 +51,28 @@ fn run() -> Result<()> {
     let text = std::fs::read_to_string(&path).with_context(|| format!("cannot read {path}"))?;
     let cfg = Config::from_toml(&text).with_context(|| format!("bad config {path}"))?;
     let id = load_identity(&cfg.identity_file)?;
-    println!("fingerprint: {}", id.fingerprint());
-    Ok(())
+    let store = Arc::new(Mutex::new(Store::open(&cfg.database).with_context(|| format!("cannot open {}", cfg.database.display()))?));
+    let gh = github(&cfg)?;
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    rt.block_on(async {
+        let listener = SignalListener::bind(cfg.listen, &id).with_context(|| format!("cannot listen on {}", cfg.listen))?;
+        println!("fingerprint: {}", id.fingerprint());
+        println!("listening on {}", listener.local_addr());
+        tokio::select! {
+            _ = serve_on(listener, gh, store) => {}
+            _ = tokio::signal::ctrl_c() => log::info!("stopping"),
+        }
+        Ok(())
+    })
+}
+
+#[cfg(feature = "fake-github")]
+fn github(_cfg: &Config) -> Result<Arc<dyn GitHub>> {
+    log::warn!("FAKE GITHUB: every controller is logged in as @fake-helper. Tests only, never in public.");
+    Ok(Arc::new(featherdesk_server::github::FakeGitHub))
+}
+
+#[cfg(not(feature = "fake-github"))]
+fn github(cfg: &Config) -> Result<Arc<dyn GitHub>> {
+    Ok(Arc::new(featherdesk_server::github::HttpGitHub::new(&cfg.github_client_id)?))
 }

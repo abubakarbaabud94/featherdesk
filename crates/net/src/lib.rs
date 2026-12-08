@@ -2,6 +2,7 @@
 //! self-signed certificate by SHA-256 fingerprint.
 
 mod identity;
+mod secret;
 mod session;
 mod verify;
 
@@ -14,6 +15,7 @@ use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
 pub use identity::{BadFingerprint, Fingerprint, Identity};
+pub use secret::{BadSecret, Secret};
 pub use session::Session;
 
 pub const ALPN: &[u8] = b"featherdesk/1";
@@ -60,6 +62,10 @@ fn other(e: impl std::fmt::Display) -> NetError {
     NetError::Other(e.to_string())
 }
 
+const LISTENER_CLOSED: &str = "listener closed";
+/// How long a new connection has to send the session secret.
+const AUTH_WAIT: Duration = Duration::from_secs(5);
+
 /// The client side: waits for a controller.
 pub struct Listener {
     endpoint: quinn::Endpoint,
@@ -86,8 +92,31 @@ impl Listener {
         self.endpoint.local_addr().expect("bound endpoint has an address")
     }
 
+    /// Waits for a controller that knows `secret`. Connections that fail the
+    /// handshake, or do not send the secret within 5 s, are closed and the
+    /// wait goes on.
+    pub async fn accept_authorized(&self, secret: &Secret) -> Result<Session, NetError> {
+        loop {
+            let session = match self.accept().await {
+                Ok(s) => s,
+                Err(NetError::Closed(r)) if r == LISTENER_CLOSED => return Err(NetError::Closed(r)),
+                Err(e) => {
+                    log::warn!("refused a connection: {e}");
+                    continue;
+                }
+            };
+            match tokio::time::timeout(AUTH_WAIT, session.recv()).await {
+                Ok(Ok(Some(featherdesk_proto::Message::Auth { secret: s }))) if secret.matches(&s) => return Ok(session),
+                _ => {
+                    log::warn!("refused a controller without the session secret");
+                    session.close("not authorized");
+                }
+            }
+        }
+    }
+
     pub async fn accept(&self) -> Result<Session, NetError> {
-        let incoming = self.endpoint.accept().await.ok_or_else(|| NetError::Closed("listener closed".into()))?;
+        let incoming = self.endpoint.accept().await.ok_or_else(|| NetError::Closed(LISTENER_CLOSED.into()))?;
         let conn = incoming.await.map_err(session::conn_err)?;
         Session::accept(self.endpoint.clone(), conn).await
     }

@@ -63,6 +63,12 @@ impl Session {
         }
     }
 
+    /// Controller side: proves it knows the client's session secret. Send
+    /// this first; the client ignores the connection otherwise.
+    pub async fn authenticate(&self, secret: &crate::Secret) -> Result<(), NetError> {
+        self.send(&Message::Auth { secret: secret.0 }).await
+    }
+
     pub async fn send(&self, m: &Message) -> Result<(), NetError> {
         let bytes = encode_message(m);
         self.send.lock().await.write_all(&bytes).await.map_err(write_err)
@@ -131,11 +137,22 @@ impl Session {
         }
     }
 
-    /// Closes the session and waits (at most 1 s) until the peer has been told,
-    /// so it sees a clean end even if this process exits right after.
+    /// Closes the session and waits (at most 1 s each) until control messages
+    /// already sent have been received and the peer has been told, so it sees
+    /// them and a clean end even if this process exits right after.
     pub async fn shutdown(&self, reason: &str) {
+        let wait = std::time::Duration::from_secs(1);
+        // Closing the connection drops unsent stream data: finish the control
+        // stream first and wait until the peer acknowledged all of it.
+        let _ = tokio::time::timeout(wait, async {
+            let mut s = self.send.lock().await;
+            if s.finish().is_ok() {
+                let _ = s.stopped().await;
+            }
+        })
+        .await;
         self.close(reason);
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), self.endpoint.wait_idle()).await;
+        let _ = tokio::time::timeout(wait, self.endpoint.wait_idle()).await;
     }
 
     pub fn close(&self, reason: &str) {

@@ -59,3 +59,31 @@ fn frame_roundtrip() {
     let f = VideoFrame { seq: 7, ts_us: 123_456, keyframe: true, data: vec![0, 0, 0, 1, 0x67] };
     assert_eq!(decode_frame(&encode_frame(&f)).unwrap(), f);
 }
+
+#[test]
+fn input_messages_roundtrip() {
+    let events = [
+        InputEvent::MouseMove { x: 0, y: 65535 },
+        InputEvent::MouseButton { button: MouseButton::Left, down: true },
+        InputEvent::MouseButton { button: MouseButton::X2, down: false },
+        InputEvent::Wheel { delta: -120, horizontal: false },
+        InputEvent::Wheel { delta: 240, horizontal: true },
+        InputEvent::Key { scan: 0x4B, extended: true, down: true },
+        InputEvent::ReleaseAll,
+    ];
+    let mut msgs: Vec<Message> = events.iter().map(|e| Message::Input(*e)).collect();
+    msgs.push(Message::InputBlocked);
+    msgs.push(Message::RestartingElevated);
+    msgs.push(Message::Auth { secret: [7; 16] });
+    for m in msgs {
+        let enc = encode_message(&m);
+        let (dec, consumed) = decode_message(&enc).unwrap();
+        assert_eq!(dec, m);
+        assert_eq!(consumed, enc.len());
+    }
+}
+
+#[test]
+fn protocol_version_is_2() {
+    assert_eq!(PROTOCOL_VERSION, 2);
+}

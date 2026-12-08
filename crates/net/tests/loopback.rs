@@ -211,3 +211,70 @@ async fn sender_is_backpressured() {
     let n = sent.load(Ordering::SeqCst);
     assert!(n <= MAX_FRAMES_IN_FLIGHT as usize, "sender queued {n} frames without the receiver reading");
 }
+
+/// Review fix: a message sent right before `shutdown` must still arrive
+/// (the client's "restarting as administrator" notice, the controller's Bye).
+#[tokio::test(flavor = "current_thread")]
+async fn message_before_shutdown_is_delivered() {
+    let id = Identity::generate();
+    let listener = Listener::bind(any_local(), &id).unwrap();
+    let addr = listener.local_addr();
+    let fp = id.fingerprint();
+
+    let controller = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let c = connect(addr, fp).await.unwrap();
+            c.send(&Message::RestartingElevated).await.unwrap();
+            c.shutdown("bye").await;
+        });
+        drop(rt);
+    });
+    let client = listener.accept().await.unwrap();
+    tokio::task::spawn_blocking(move || controller.join().unwrap()).await.unwrap();
+    let msg = tokio::time::timeout(Duration::from_secs(3), client.recv()).await.expect("nothing within 3 s");
+    assert!(matches!(msg, Ok(Some(Message::RestartingElevated))), "got {msg:?}");
+}
+
+/// Review #2: the client must not take input from whoever reaches its port.
+#[test]
+fn secret_text_roundtrip() {
+    let s = Secret::generate();
+    let text = s.to_string();
+    assert_eq!(text.len(), 32);
+    assert_eq!(text.parse::<Secret>().unwrap(), s);
+    assert_ne!(Secret::generate(), s);
+    assert!("abc".parse::<Secret>().is_err());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn controller_with_secret_is_accepted() {
+    let id = Identity::generate();
+    let listener = Listener::bind(any_local(), &id).unwrap();
+    let (addr, fp, secret) = (listener.local_addr(), id.fingerprint(), Secret::generate());
+    let controller = async {
+        let c = connect(addr, fp).await.unwrap();
+        c.authenticate(&secret).await.unwrap();
+        c
+    };
+    let client = tokio::time::timeout(Duration::from_secs(3), listener.accept_authorized(&secret));
+    let (_c, s) = tokio::join!(controller, client);
+    assert!(s.expect("accepted within 3 s").is_ok());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn controller_without_secret_is_refused() {
+    let id = Identity::generate();
+    let listener = Listener::bind(any_local(), &id).unwrap();
+    let (addr, fp, secret) = (listener.local_addr(), id.fingerprint(), Secret::generate());
+    let intruder = async {
+        let c = connect(addr, fp).await.unwrap();
+        c.authenticate(&Secret::generate()).await.unwrap();
+        // The client closes the connection on it.
+        tokio::time::timeout(Duration::from_secs(3), c.recv()).await.expect("closed within 3 s")
+    };
+    let client = tokio::time::timeout(Duration::from_millis(1500), listener.accept_authorized(&secret));
+    let (seen, accepted) = tokio::join!(intruder, client);
+    assert!(accepted.is_err(), "a wrong secret must not give a session");
+    assert!(!matches!(seen, Ok(Some(_))), "intruder got a message: {seen:?}");
+}

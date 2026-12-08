@@ -265,6 +265,7 @@ dependencies = [
  "featherdesk-proto",
  "log",
  "tokio",
+ "windows",
 ]
 
 [[package]]
@@ -289,6 +290,7 @@ dependencies = [
  "log",
  "quinn",
  "rcgen",
+ "ring",
  "rustls",
  "sha2",
  "thiserror",
@@ -299,6 +301,7 @@ dependencies = [
 name = "featherdesk-platform"
 version = "0.1.0"
 dependencies = [
+ "featherdesk-proto",
  "log",
  "thiserror",
  "windows",

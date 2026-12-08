@@ -27,6 +27,11 @@ where
         Pipeline { capturer, encoder, last: None, next_seq: 0, keyframe_pending: true, config_pending: true }
     }
 
+    /// The capturer, e.g. to read where the monitor is after a `Config`.
+    pub fn capturer(&self) -> &C {
+        &self.capturer
+    }
+
     pub fn request_keyframe(&mut self) {
         self.keyframe_pending = true;
     }

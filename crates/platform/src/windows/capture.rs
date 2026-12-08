@@ -13,7 +13,7 @@ use windows::core::Interface;
 
 use super::vp::{VideoProcessor, texture};
 use super::{D3DDevice, GpuFrame};
-use crate::{CaptureEvent, Capturer, MAX_ENCODE_SIZE, PlatformError, Rotation, Size, encode_size, oriented};
+use crate::{CaptureEvent, Capturer, MAX_ENCODE_SIZE, PlatformError, Rect, Rotation, Size, encode_size, oriented};
 
 /// How many NV12 output textures rotate. A consumer may still hold the previous
 /// frame (an async hardware encoder does) while the next one is written.
@@ -38,6 +38,8 @@ struct State {
     dup: IDXGIOutputDuplication,
     /// Desktop size as duplicated (before rotation and scaling).
     native: Size,
+    /// Where this monitor sits on the virtual desktop.
+    rect: Rect,
     size: Size,
     /// Copy of the desktop, only on drivers that refuse the duplicated texture
     /// as video processor input.
@@ -53,6 +55,12 @@ impl DxgiCapturer {
         let st = State::new(dev, monitor)?;
         let size = st.size;
         Ok(DxgiCapturer { dev: dev.clone(), monitor, st: Some(st), size, last_try: Instant::now() })
+    }
+
+    /// Where the captured monitor sits on the virtual desktop, in pixels;
+    /// None while the desktop is unavailable. Changes after `Reset`.
+    pub fn desktop_rect(&self) -> Option<Rect> {
+        self.st.as_ref().map(|s| s.rect)
     }
 
     /// Tries to get the desktop back. `Reset` on success, `Timeout` otherwise.
@@ -83,6 +91,8 @@ impl State {
         unsafe {
             let dxgi: IDXGIDevice = dev.device.cast()?;
             let output: IDXGIOutput1 = dxgi.GetAdapter()?.EnumOutputs(monitor)?.cast()?;
+            let d = output.GetDesc()?.DesktopCoordinates;
+            let rect = Rect { left: d.left, top: d.top, right: d.right, bottom: d.bottom };
             let dup = output.DuplicateOutput(&dev.device)?;
             let desc = dup.GetDesc();
             let native = Size { width: desc.ModeDesc.Width, height: desc.ModeDesc.Height };
@@ -99,7 +109,7 @@ impl State {
                 DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
             )?;
             vp.set_rotation(rotation);
-            Ok(State { dup, native, size, bgra: None, ring, next: 0, vp, holding: false })
+            Ok(State { dup, native, rect, size, bgra: None, ring, next: 0, vp, holding: false })
         }
     }
 }

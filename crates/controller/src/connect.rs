@@ -171,6 +171,7 @@ mod tests {
             listener,
             Arc::new(FakeGitHub),
             Arc::new(Mutex::new(Store::open_in_memory().unwrap())),
+            None,
         ));
 
         let ctl = connect_signal(addr, sfp).await.unwrap();

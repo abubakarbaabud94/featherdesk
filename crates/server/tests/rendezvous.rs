@@ -6,9 +6,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use featherdesk_net::{ControllerPake, Fingerprint, Identity, SignalLink, SignalListener, client_respond, connect_signal};
-use featherdesk_proto::{GoneReason, SessionCode, Signal};
+use featherdesk_proto::{GoneReason, RelayTicket, SessionCode, Signal};
 use featherdesk_server::github::FakeGitHub;
-use featherdesk_server::rendezvous::serve_on;
+use featherdesk_server::relay::{Relay, Usage};
+use featherdesk_server::rendezvous::{serve_on, session_summary};
 use featherdesk_server::store::Store;
 
 struct Server {
@@ -18,12 +19,21 @@ struct Server {
 }
 
 fn start() -> Server {
+    start_with(None)
+}
+
+fn start_with(relay: Option<Relay>) -> Server {
     let id = Identity::generate();
     let listener = SignalListener::bind("127.0.0.1:0".parse().unwrap(), &id).unwrap();
     let addr = listener.local_addr();
     let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
-    tokio::spawn(serve_on(listener, Arc::new(FakeGitHub), store.clone()));
+    tokio::spawn(serve_on(listener, Arc::new(FakeGitHub), store.clone(), relay));
     Server { addr, fp: id.fingerprint(), store }
+}
+
+async fn start_relay() -> (Server, Relay) {
+    let relay = Relay::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    (start_with(Some(relay.clone())), relay)
 }
 
 async fn recv(link: &SignalLink) -> Signal {
@@ -50,8 +60,12 @@ const SECRET: [u8; 4] = *b"K7QX";
 /// Controller sends Connect; the client answers the PAKE. Returns the
 /// controller's PAKE state and the client's view of the request.
 async fn start_pake(ctl: &SignalLink, cli: &SignalLink, id: u32, ctl_secret: [u8; 4]) -> (u64, Signal) {
+    start_pake_from(ctl, cli, id, ctl_secret, vec![]).await
+}
+
+async fn start_pake_from(ctl: &SignalLink, cli: &SignalLink, id: u32, ctl_secret: [u8; 4], addrs: Vec<SocketAddr>) -> (u64, Signal) {
     let (pake, msg) = ControllerPake::start(&SessionCode { id, secret: ctl_secret });
-    ctl.send(&Signal::Connect { id, pake: msg, addrs: vec![] }).await.unwrap();
+    ctl.send(&Signal::Connect { id, pake: msg, addrs }).await.unwrap();
     let req_signal = recv(cli).await;
     let Signal::Request { req, pake: msg_a, .. } = req_signal.clone() else { panic!("expected Request, got {req_signal:?}") };
     let fp = Fingerprint([5; 32]);
@@ -203,4 +217,96 @@ async fn report_is_stored() {
     cli.send(&Signal::Report { req }).await.unwrap();
     assert_eq!(recv(&ctl).await, Signal::Denied);
     assert_eq!(s.store.lock().unwrap().report_count(1).unwrap(), 1);
+}
+
+/// A client and a controller through PAKE to the client's PakeConfirm.
+async fn confirmed(s: &Server, ctl_addrs: Vec<SocketAddr>) -> (SignalLink, SignalLink, u64) {
+    let (cli, id) = client(s).await;
+    let ctl = controller(s).await;
+    let (req, _) = start_pake_from(&ctl, &cli, id, SECRET, ctl_addrs).await;
+    assert!(matches!(recv(&cli).await, Signal::PakeConfirm { .. }));
+    (cli, ctl, req)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn allow_exchanges_candidates_both_ways() {
+    let (s, relay) = start_relay().await;
+    let ctl_local: SocketAddr = "10.1.2.3:4000".parse().unwrap();
+    let cli_local: SocketAddr = "192.168.1.5:5000".parse().unwrap();
+    let (cli, ctl, req) = confirmed(&s, vec![ctl_local]).await;
+    cli.send(&Signal::Answer { req, allow: true, addrs: vec![cli_local] }).await.unwrap();
+
+    let Signal::Allowed { addrs, relay: Some(RelayTicket { port: p1, token: t1 }) } = recv(&ctl).await else {
+        panic!("expected Allowed with a ticket")
+    };
+    assert!(addrs.contains(&cli_local), "{addrs:?}");
+    // What the server saw of the client's link: its local port, on loopback here.
+    let cli_seen = SocketAddr::from(([127, 0, 0, 1], cli.local_port()));
+    assert!(addrs.contains(&cli_seen), "{addrs:?} lacks {cli_seen}");
+
+    let Signal::Punch { req: r, addrs, relay: Some(RelayTicket { port: p2, token: t2 }) } = recv(&cli).await else {
+        panic!("expected Punch with a ticket")
+    };
+    assert_eq!(r, req);
+    assert!(addrs.contains(&ctl_local), "{addrs:?}");
+    let ctl_seen = SocketAddr::from(([127, 0, 0, 1], ctl.local_port()));
+    assert!(addrs.contains(&ctl_seen), "{addrs:?} lacks {ctl_seen}");
+
+    assert_eq!(p1, relay.local_addr().port());
+    assert_eq!(p2, relay.local_addr().port());
+    assert_ne!(t1, t2);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn allow_without_relay_offers_none() {
+    let s = start();
+    let (cli, ctl, req) = confirmed(&s, vec![]).await;
+    cli.send(&Signal::Answer { req, allow: true, addrs: vec![] }).await.unwrap();
+    assert!(matches!(recv(&ctl).await, Signal::Allowed { relay: None, .. }));
+    assert!(matches!(recv(&cli).await, Signal::Punch { relay: None, .. }));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ipv6_candidates_are_dropped() {
+    let s = start();
+    let (cli, _ctl, req) = confirmed(&s, vec!["[::1]:4000".parse().unwrap(), "10.0.0.2:4000".parse().unwrap()]).await;
+    cli.send(&Signal::Answer { req, allow: true, addrs: vec![] }).await.unwrap();
+    let Signal::Punch { addrs, .. } = recv(&cli).await else { panic!("expected Punch") };
+    assert!(addrs.iter().all(SocketAddr::is_ipv4), "{addrs:?}");
+    assert!(addrs.contains(&"10.0.0.2:4000".parse().unwrap()));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn session_over_releases_relay() {
+    let (s, relay) = start_relay().await;
+    let (cli, _ctl, req) = confirmed(&s, vec![]).await;
+    cli.send(&Signal::Answer { req, allow: true, addrs: vec![] }).await.unwrap();
+    let _punch = recv(&cli).await;
+    // A fresh relay's first allocation has id 1.
+    assert!(relay.usage(1).is_some());
+    cli.send(&Signal::SessionOver { req }).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(relay.usage(1), None);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn client_gone_after_allow_releases_relay() {
+    let (s, relay) = start_relay().await;
+    let (cli, _ctl, req) = confirmed(&s, vec![]).await;
+    cli.send(&Signal::Answer { req, allow: true, addrs: vec![] }).await.unwrap();
+    let _punch = recv(&cli).await;
+    assert!(relay.usage(1).is_some());
+    cli.close("bye");
+    drop(cli);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(relay.usage(1), None);
+}
+
+#[test]
+fn summary_names_path_and_bytes() {
+    assert_eq!(session_summary("a", 123_456_789, 75, Usage::default()), "session @a \u{2192} 123456789: 75 s, direct");
+    assert_eq!(
+        session_summary("a", 123_456_789, 75, Usage { bytes: 2_400_000, relayed: true }),
+        "session @a \u{2192} 123456789: 75 s, relay, 2.4 MB"
+    );
 }

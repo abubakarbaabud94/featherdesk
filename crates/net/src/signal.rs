@@ -52,6 +52,11 @@ impl SignalLink {
         self.ctl.recv().await
     }
 
+    /// The port of this app's socket (the session uses the same one).
+    pub fn local_port(&self) -> u16 {
+        self._endpoint.local_addr().map(|a| a.port()).unwrap_or(0)
+    }
+
     pub fn remote_addr(&self) -> SocketAddr {
         self.conn.remote_address()
     }

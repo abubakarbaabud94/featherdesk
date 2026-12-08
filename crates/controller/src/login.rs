@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
-use featherdesk_net::{Fingerprint, SignalLink, connect_signal};
+use featherdesk_net::{Fingerprint, Peer, SignalLink};
 use featherdesk_proto::{Profile, Signal};
 use windows::Win32::Foundation::{HLOCAL, LocalFree};
 use windows::Win32::Security::Cryptography::{
@@ -122,13 +122,15 @@ pub trait LoginUi {
 /// Signs in: resumes with the stored token, or runs GitHub's device flow.
 /// Returns the signal link (logged in) and this user's profile.
 pub async fn ensure(
+    peer: &Peer,
     server: SocketAddr,
     fp: Fingerprint,
     tokens: &TokenFile,
     ui: &impl LoginUi,
 ) -> Result<(SignalLink, Profile)> {
     if let Some(token) = tokens.load() {
-        let link = connect_signal(server, fp)
+        let link = peer
+            .signal(server, fp)
             .await
             .context("cannot reach the server")?;
         link.send(&Signal::Resume { token }).await?;
@@ -142,7 +144,8 @@ pub async fn ensure(
             other => bail!("unexpected answer from the server: {other:?}"),
         }
     }
-    let link = connect_signal(server, fp)
+    let link = peer
+        .signal(server, fp)
         .await
         .context("cannot reach the server")?;
     link.send(&Signal::StartLogin).await?;
@@ -219,10 +222,13 @@ mod tests {
             None,
         ));
 
+        let peer = featherdesk_net::Peer::bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let tokens = TokenFile::at(temp_file("stale"));
         tokens.save(&[9; 32]).unwrap();
         let ui = Recorder::default();
-        let (_link, profile) = ensure(addr, id.fingerprint(), &tokens, &ui).await.unwrap();
+        let (_link, profile) = ensure(&peer, addr, id.fingerprint(), &tokens, &ui)
+            .await
+            .unwrap();
         assert_eq!(profile.login, "fake-helper");
         assert_eq!(
             ui.0.borrow().as_slice(),
@@ -234,7 +240,9 @@ mod tests {
 
         // The saved token now resumes without a new login.
         let ui2 = Recorder::default();
-        let (_link, again) = ensure(addr, id.fingerprint(), &tokens, &ui2).await.unwrap();
+        let (_link, again) = ensure(&peer, addr, id.fingerprint(), &tokens, &ui2)
+            .await
+            .unwrap();
         assert_eq!(again.login, "fake-helper");
         assert!(ui2.0.borrow().is_empty());
     }

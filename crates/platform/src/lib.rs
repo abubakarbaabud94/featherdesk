@@ -7,7 +7,7 @@ mod pressed;
 pub mod windows;
 
 pub use geometry::{MAX_ENCODE_SIZE, Rect, Rotation, Size, encode_size, oriented, to_virtual_desk};
-pub use pressed::Pressed;
+pub use pressed::{Injected, Tracker};
 
 #[derive(thiserror::Error, Debug)]
 pub enum PlatformError {

@@ -22,10 +22,15 @@ impl InputSink for Injector {
     fn set_monitor(&mut self, r: Rect) {
         Injector::set_monitor(self, r)
     }
+    /// Session end: keep trying for a while if an elevated window refuses.
     fn release_all(&mut self) {
-        Injector::release_all(self)
+        Injector::release_all_within(self, RELEASE_FOR, RELEASE_EVERY);
     }
 }
+
+/// At the end of a session, how long to keep retrying refused releases.
+const RELEASE_FOR: std::time::Duration = std::time::Duration::from_secs(2);
+const RELEASE_EVERY: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Injects one event. `monitor` is the captured monitor right now (it moves
 /// when the display changes). Returns a message for the controller, if any.

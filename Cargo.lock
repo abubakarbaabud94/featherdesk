@@ -265,6 +265,7 @@ dependencies = [
  "featherdesk-proto",
  "log",
  "tokio",
+ "windows",
 ]
 
 [[package]]

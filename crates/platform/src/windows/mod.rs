@@ -13,7 +13,7 @@ pub use capture::DxgiCapturer;
 pub use decoder::{MfDecoder, read_nv12_luma_mean};
 pub use encoder::{EncoderKind, MfEncoder, solid_nv12};
 pub use device::{D3DDevice, GpuFrame};
-pub use input::{Injected, Injector};
+pub use input::{INJECTED_MARK, Injected, Injector};
 pub use render::{Renderer, letterbox};
 
 use crate::PlatformError;

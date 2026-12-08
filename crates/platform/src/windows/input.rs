@@ -8,6 +8,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::{Pressed, Rect, to_virtual_desk};
 
+/// Tag on every event this injector sends (`dwExtraInfo`). A controller on
+/// the same desktop (loopback tests) ignores input carrying it, so injected
+/// input is not sent back around in a loop.
+pub const INJECTED_MARK: usize = 0x4644_5350; // "FDSP"
+
 /// What happened to one injected event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Injected {
@@ -80,7 +85,7 @@ impl Injector {
                 let input = INPUT {
                     r#type: INPUT_KEYBOARD,
                     Anonymous: INPUT_0 {
-                        ki: KEYBDINPUT { wVk: VIRTUAL_KEY(0), wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: 0 },
+                        ki: KEYBDINPUT { wVk: VIRTUAL_KEY(0), wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: INJECTED_MARK },
                     },
                 };
                 self.track(ev, send(input))
@@ -124,7 +129,7 @@ fn virtual_screen() -> Rect {
 fn mouse(dx: i32, dy: i32, data: i32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
     INPUT {
         r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 { mi: MOUSEINPUT { dx, dy, mouseData: data as u32, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
+        Anonymous: INPUT_0 { mi: MOUSEINPUT { dx, dy, mouseData: data as u32, dwFlags: flags, time: 0, dwExtraInfo: INJECTED_MARK } },
     }
 }
 

@@ -3,6 +3,8 @@
 //! Plan 1 (loopback): `featherdesk --connect <ip:port> --fingerprint <64 hex>`.
 
 mod gate;
+mod hook;
+mod input;
 mod window;
 
 use std::net::SocketAddr;
@@ -13,18 +15,23 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use featherdesk_net::{Fingerprint, Session, connect};
 use featherdesk_platform::windows::{D3DDevice, GpuFrame, MfDecoder, Renderer, set_dpi_aware};
-use featherdesk_platform::Decoder;
-use featherdesk_proto::{Message, VideoFrame};
+use featherdesk_platform::{Decoder, Size};
+use featherdesk_proto::{InputEvent, Message, MouseButton, VideoFrame};
 use gate::{FrameGate, GateDecision};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
-use window::{Event, SendHwnd, WM_ENDED, WM_FRAMES};
+use window::{Event, SendHwnd, TIMER_TITLE, WM_BLOCKED, WM_ENDED, WM_FRAMES};
 
 /// How often to ask again for a keyframe while waiting for one.
 const KEYFRAME_RETRY: Duration = Duration::from_millis(500);
+/// How long the "input blocked" note stays in the title.
+const BLOCKED_NOTE: u32 = 3000;
+/// End reason meaning the client is relaunching as administrator.
+const RESTARTING: &str = "<restarting as administrator>";
 
 /// UI thread → network thread.
 enum Command {
     RequestKeyframe,
+    Input(InputEvent),
     Close,
 }
 
@@ -55,10 +62,17 @@ fn parse_args() -> Result<(SocketAddr, Fingerprint)> {
     Ok((addr.parse().with_context(|| format!("bad address: {addr}"))?, fp.parse()?))
 }
 
+fn client(hwnd: windows::Win32::Foundation::HWND) -> Size {
+    let (width, height) = window::client_size(hwnd);
+    Size { width, height }
+}
+
 fn run() -> Result<()> {
     let (addr, fingerprint) = parse_args()?;
     set_dpi_aware();
-    let hwnd = window::create(&format!("featherdesk — {addr}"), 1280, 720)?;
+    let title = format!("featherdesk — {addr}");
+    let hwnd = window::create(&title, 1280, 720)?;
+    let hook = hook::install(hwnd)?;
     let (w, h) = window::client_size(hwnd);
 
     let device = D3DDevice::new()?;
@@ -86,6 +100,22 @@ fn run() -> Result<()> {
     let exit_code2 = exit_code.clone();
     window::run(move |ev| match ev {
         Event::Frames => ui.on_frames(&mut decoder, &mut renderer),
+        Event::MouseMove { x, y, captured } => ui.on_mouse_move(x, y, captured, client(hwnd)),
+        Event::MouseButton { button, down, x, y } => ui.on_button(button, down, x, y, client(hwnd)),
+        Event::Input(ev) => ui.send(ev),
+        Event::FocusLost => ui.on_focus_lost(),
+        Event::TogglePassthrough => {
+            hook::set_enabled(!hook::enabled());
+            window::set_passthrough_checked(hwnd, hook::enabled());
+        }
+        Event::InputBlocked => {
+            window::set_title(hwnd, &format!("{title} — input blocked: an administrator window is in front"));
+            window::start_timer(hwnd, TIMER_TITLE, BLOCKED_NOTE);
+        }
+        Event::Timer(id) => {
+            window::stop_timer(hwnd, id);
+            window::set_title(hwnd, &title);
+        }
         Event::Resized(w, h) => {
             if let Err(e) = renderer.resize(w, h) {
                 log::warn!("resize failed: {e}");
@@ -98,14 +128,24 @@ fn run() -> Result<()> {
             window::destroy(hwnd);
         }
         Event::Ended => {
-            if let Some(reason) = ended.lock().unwrap().take() {
-                window::error_box(hwnd, &format!("Connection lost: {reason}"));
-                *exit_code2.lock().unwrap() = 1;
+            match ended.lock().unwrap().take() {
+                Some(r) if r == RESTARTING => window::info_box(
+                    hwnd,
+                    "The other side is restarting as administrator. Connect again with its new fingerprint.",
+                ),
+                Some(reason) => {
+                    window::error_box(hwnd, &format!("Connection lost: {reason}"));
+                    *exit_code2.lock().unwrap() = 1;
+                }
+                None => {}
             }
             window::destroy(hwnd);
         }
     });
     let _ = net.join();
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::UnhookWindowsHookEx(hook);
+    }
     let code = *exit_code.lock().unwrap();
     if code != 0 {
         std::process::exit(code);
@@ -144,6 +184,44 @@ impl Ui {
                 GateDecision::Drop => {}
                 GateDecision::DropAndRequestKeyframe => self.request_keyframe(),
             }
+        }
+    }
+
+    /// Sends one input event to the client.
+    fn send(&mut self, ev: InputEvent) {
+        let _ = self.cmd_tx.send(Command::Input(ev));
+    }
+
+    /// This window lost the keyboard: nothing may stay held on the other side.
+    fn on_focus_lost(&mut self) {
+        self.send(InputEvent::ReleaseAll);
+    }
+
+    fn frame_size(&self) -> Option<Size> {
+        self.last_frame.as_ref().map(|f| f.size)
+    }
+
+    fn on_mouse_move(&mut self, x: i32, y: i32, captured: bool, client: Size) {
+        let p = if captured {
+            input::to_normalized_clamped(x, y, client, self.frame_size())
+        } else {
+            input::to_normalized(x, y, client, self.frame_size())
+        };
+        if let Some((x, y)) = p {
+            self.send(InputEvent::MouseMove { x, y });
+        }
+    }
+
+    /// A press over the black bars is ignored; a release always goes through
+    /// so nothing stays held.
+    fn on_button(&mut self, button: MouseButton, down: bool, x: i32, y: i32, client: Size) {
+        match input::to_normalized(x, y, client, self.frame_size()) {
+            Some((x, y)) => {
+                self.send(InputEvent::MouseMove { x, y });
+                self.send(InputEvent::MouseButton { button, down });
+            }
+            None if !down => self.send(InputEvent::MouseButton { button, down }),
+            None => {}
         }
     }
 
@@ -190,6 +268,8 @@ async fn network(
             m = session.recv() => match m {
                 Ok(Some(Message::VideoConfig { width, height })) => log::info!("remote screen {width}x{height}"),
                 Ok(Some(Message::Bye { reason })) => return Some(format!("the other side closed the session ({reason})")),
+                Ok(Some(Message::InputBlocked)) => window::post(hwnd, WM_BLOCKED),
+                Ok(Some(Message::RestartingElevated)) => return Some(RESTARTING.into()),
                 Ok(Some(other)) => log::debug!("ignoring {other:?}"),
                 Ok(None) => return Some("the other side closed the session".into()),
                 Err(e) => return Some(e.to_string()),
@@ -197,6 +277,11 @@ async fn network(
             c = cmd_rx.recv() => match c {
                 Some(Command::RequestKeyframe) => {
                     if let Err(e) = session.send(&Message::RequestKeyframe).await {
+                        return Some(e.to_string());
+                    }
+                }
+                Some(Command::Input(ev)) => {
+                    if let Err(e) = session.send(&Message::Input(ev)).await {
                         return Some(e.to_string());
                     }
                 }
@@ -211,5 +296,19 @@ async fn network(
                 }
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn focus_loss_sends_release_all() {
+        let (_frame_tx, frame_rx) = sync_channel::<VideoFrame>(1);
+        let (cmd_tx, mut cmd_rx) = unbounded_channel::<Command>();
+        let mut ui = Ui { frame_rx, gate: FrameGate::new(), last_request: None, last_frame: None, cmd_tx };
+        ui.on_focus_lost();
+        assert!(matches!(cmd_rx.try_recv(), Ok(Command::Input(featherdesk_proto::InputEvent::ReleaseAll))));
     }
 }

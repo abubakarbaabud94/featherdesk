@@ -1,36 +1,43 @@
 //! featherdesk-client: shares this screen with one controller.
 //!
-//! Plan 1 (loopback): `featherdesk-client [--listen <ip:port>]` prints its
-//! certificate fingerprint and waits for `featherdesk --connect`.
-//! The window thread shows status and buttons; the session runs on its own
-//! thread.
+//! `featherdesk-client --server <host:port> --server-fingerprint <hex>`
+//! registers with the server and shows a session code. A controller who
+//! knows the code asks to connect; the user clicks Allow, Deny or Report.
+//! The window thread shows the code, the request and the banner; the server
+//! link and the session run on their own thread.
 
 mod elevate;
 mod input;
 mod notice;
 mod pipeline;
+mod reconnect;
+mod request;
+mod signal;
 mod ui;
 
-use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use featherdesk_net::{Identity, Listener, Secret, Session};
+use featherdesk_net::{Fingerprint, Listener, Session, SignalLink, connect_signal};
 use featherdesk_platform::windows::{D3DDevice, DxgiCapturer, Injector, MfEncoder, set_dpi_aware};
 use featherdesk_platform::{Capturer, Rect};
-use featherdesk_proto::Message;
+use featherdesk_proto::{Message, Signal};
 use notice::BlockNotice;
 use pipeline::{Pipeline, PipelineOut};
+use request::Choice;
+use signal::{Action, Approved, ClientState};
 use tokio::sync::mpsc;
-use ui::{SendHwnd, UiEvent, WM_ENDED, WM_STATUS};
+use ui::{SendHwnd, UiEvent, UiHandle, Update, WM_ENDED};
 
-const DEFAULT_LISTEN: &str = "127.0.0.1:47000";
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 const BITRATE: u32 = 4_000_000;
 /// At most one "input blocked" notice per this long.
 const BLOCK_NOTICE_EVERY: Duration = Duration::from_secs(1);
+/// How long the controller has to connect after Allow.
+const ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Where the captured monitor is on the virtual desktop; written by the
 /// capture thread whenever the screen is (re)opened.
@@ -39,14 +46,18 @@ type MonitorRect = Arc<Mutex<Option<Rect>>>;
 /// Window thread → session thread.
 enum UiCommand {
     Stop,
-    /// The elevated copy has started: tell the controller and end.
+    /// The elevated copy has started: tell the controller (if any) and end.
     Restarting,
+    /// The answer in the request dialog.
+    Answer { allow: bool },
+    /// Report from the request dialog or the banner.
+    Report,
 }
 
-/// How long a relaunched (elevated) client keeps trying to bind the address
-/// its parent is still releasing.
-const BIND_RETRY: Duration = Duration::from_millis(300);
-const BIND_TRIES: u32 = 10;
+struct Args {
+    server: SocketAddr,
+    fingerprint: Fingerprint,
+}
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -56,58 +67,88 @@ fn main() {
     }
 }
 
-fn parse_args() -> Result<SocketAddr> {
-    let mut listen = DEFAULT_LISTEN.to_string();
+const USAGE: &str = "usage: featherdesk-client --server <host:port> --server-fingerprint <64 hex>";
+
+fn parse_args() -> Result<Args> {
+    let (mut server, mut fingerprint) = (None, None);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
-            "--listen" => listen = args.next().context("--listen needs <ip:port>")?,
+            "--server" => server = Some(args.next().context("--server needs <host:port>")?),
+            "--server-fingerprint" => fingerprint = Some(args.next().context("--server-fingerprint needs <64 hex>")?),
             "-h" | "--help" => {
-                println!("usage: featherdesk-client [--listen <ip:port>]   (default {DEFAULT_LISTEN})");
+                println!("{USAGE}");
                 std::process::exit(0);
             }
-            other => bail!("unknown argument: {other}"),
+            other => bail!("unknown argument: {other}\n{USAGE}"),
         }
     }
-    listen.parse().with_context(|| format!("bad address: {listen}"))
+    let server = server.with_context(|| format!("--server is required\n{USAGE}"))?;
+    let fingerprint = fingerprint.with_context(|| format!("--server-fingerprint is required\n{USAGE}"))?;
+    let server = server
+        .to_socket_addrs()
+        .with_context(|| format!("bad server address: {server}"))?
+        .next()
+        .with_context(|| format!("no address for {server}"))?;
+    let fingerprint = fingerprint.parse().context("bad --server-fingerprint")?;
+    Ok(Args { server, fingerprint })
 }
 
 fn run() -> Result<()> {
-    let addr = parse_args()?;
+    let args = parse_args()?;
     set_dpi_aware();
     let elevated = elevate::is_elevated();
-    let hwnd = ui::create(&format!("Waiting for the controller on {addr}"), elevated)?;
+    let hwnd = ui::create(elevated)?;
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<UiCommand>();
     // Session thread → window: the error to show before closing, if any.
     let ended: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let net = {
-        let ui = SendHwnd(hwnd);
+        let win = SendHwnd(hwnd);
         let ended = ended.clone();
         std::thread::spawn(move || {
             let result = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .map_err(anyhow::Error::from)
-                .and_then(|rt| rt.block_on(serve(addr, cmd_rx, ui)));
+                .and_then(|rt| rt.block_on(serve(args, cmd_rx, UiHandle(win))));
             *ended.lock().unwrap() = notice::end_notice(&result);
-            ui::post(ui, WM_ENDED, 0);
+            ui::post(win, WM_ENDED, 0);
             result
         })
     };
 
     ui::run(move |ev| match ev {
-        UiEvent::Status(connected) => {
-            ui::set_status(if connected { "Sharing this screen" } else { "Waiting for the controller" })
+        UiEvent::Update(Update::Code(code)) => ui::show_code(&code),
+        UiEvent::Update(Update::Status(text)) => ui::show_status(&text),
+        UiEvent::Update(Update::Banner(login)) => ui::show_banner(&login),
+        UiEvent::Update(Update::CloseRequest) => request::close(),
+        UiEvent::Update(Update::Request(profile)) => {
+            let tx = cmd_tx.clone();
+            let shown = request::show(&profile, move |choice| {
+                let _ = tx.send(match choice {
+                    Choice::Allow => UiCommand::Answer { allow: true },
+                    Choice::Deny => UiCommand::Answer { allow: false },
+                    Choice::Report => UiCommand::Report,
+                });
+            });
+            if let Err(e) = shown {
+                log::warn!("cannot show the request: {e:#}");
+                let _ = cmd_tx.send(UiCommand::Answer { allow: false });
+            }
         }
         UiEvent::Stop => {
             let _ = cmd_tx.send(UiCommand::Stop);
+        }
+        UiEvent::Report => {
+            let _ = cmd_tx.send(UiCommand::Report);
         }
         UiEvent::Restart => {
             // The UAC prompt blocks this thread only; the session keeps running.
             let args: Vec<String> = std::env::args().skip(1).collect();
             match elevate::relaunch_elevated(&args) {
                 Ok(true) => {
-                    ui::set_status("Restarting as administrator…");
+                    ui::hide_restart();
+                    ui::show_status("Restarting as administrator…");
                     let _ = cmd_tx.send(UiCommand::Restarting);
                 }
                 Ok(false) => {} // the user said No
@@ -115,6 +156,7 @@ fn run() -> Result<()> {
             }
         }
         UiEvent::Ended => {
+            request::close();
             if let Some(text) = ended.lock().unwrap().take() {
                 ui::error_box(hwnd, &text);
             }
@@ -124,47 +166,233 @@ fn run() -> Result<()> {
     net.join().unwrap_or_else(|_| Err(anyhow::anyhow!("session thread panicked")))
 }
 
-/// Binds `addr`, retrying briefly: right after "Restart as administrator"
-/// the old process may still hold it.
-fn bind(addr: SocketAddr, id: &Identity) -> Result<Listener> {
-    let mut tries = 0;
+/// Waits until the window asks the process to end; other commands are stale
+/// (no request is open while there is no server link).
+async fn quit_requested(cmds: &mut mpsc::UnboundedReceiver<UiCommand>) {
     loop {
-        match Listener::bind(addr, id) {
-            Ok(l) => return Ok(l),
-            Err(e) if tries + 1 < BIND_TRIES => {
-                log::debug!("bind {addr}: {e}; retrying");
-                tries += 1;
-                std::thread::sleep(BIND_RETRY);
-            }
-            Err(e) => return Err(e.into()),
+        match cmds.recv().await {
+            Some(UiCommand::Stop | UiCommand::Restarting) | None => return,
+            Some(UiCommand::Answer { .. } | UiCommand::Report) => {}
         }
     }
 }
 
-async fn serve(addr: SocketAddr, mut cmds: mpsc::UnboundedReceiver<UiCommand>, ui: SendHwnd) -> Result<()> {
-    let id = Identity::generate();
-    let listener = bind(addr, &id)?;
-    let secret = Secret::generate();
-    if !addr.ip().is_loopback() {
-        println!("warning: anyone who can reach this port and has the secret below can view and control this PC");
+/// Keeps a link to the server (reconnecting with backoff) until the user
+/// stops, restarts as administrator, or a session fails.
+async fn serve(args: Args, mut cmds: mpsc::UnboundedReceiver<UiCommand>, ui: UiHandle) -> Result<()> {
+    let mut st = ClientState::new();
+    let mut attempt = 0;
+    loop {
+        let link = tokio::select! {
+            l = connect_signal(args.server, args.fingerprint) => l,
+            _ = quit_requested(&mut cmds) => return Ok(()),
+            _ = tokio::signal::ctrl_c() => return Ok(()),
+        };
+        match link {
+            Ok(link) => {
+                attempt = 0;
+                let flow = run_link(&link, &mut st, &mut cmds, ui).await;
+                // The server forgets this client's code and request with the link.
+                ui.update(Update::CloseRequest);
+                match flow? {
+                    Flow::Quit => {
+                        link.shutdown("client closing").await;
+                        return Ok(());
+                    }
+                    Flow::Lost => log::warn!("lost the server link"),
+                }
+            }
+            Err(e) => log::warn!("cannot reach the server: {e}"),
+        }
+        ui.update(Update::Status("Can't reach the server, retrying…".into()));
+        let wait = reconnect::delay(attempt);
+        attempt = attempt.saturating_add(1);
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            _ = quit_requested(&mut cmds) => return Ok(()),
+            _ = tokio::signal::ctrl_c() => return Ok(()),
+        }
     }
-    println!("fingerprint: {}", id.fingerprint());
-    println!("secret: {secret}");
-    println!("listening on {}", listener.local_addr());
-    println!(
-        "connect with: featherdesk --connect {} --fingerprint {} --secret {secret}",
-        listener.local_addr(),
-        id.fingerprint()
-    );
+}
 
-    let session = tokio::select! {
-        s = listener.accept_authorized(&secret) => s?,
-        _ = tokio::signal::ctrl_c() => return Ok(()),
-        // Stop, or the elevated copy started: nobody is connected to tell.
-        _ = cmds.recv() => return Ok(()),
+/// How a server link ended without an error.
+enum Flow {
+    /// Stop, Ctrl+C, or the elevated copy took over: end the process.
+    Quit,
+    /// The server went away: reconnect.
+    Lost,
+}
+
+/// Sends `m`; `false` when the link is gone.
+async fn send(link: &SignalLink, m: Signal) -> bool {
+    match link.send(&m).await {
+        Ok(()) => true,
+        Err(e) => {
+            log::debug!("server send failed: {e}");
+            false
+        }
+    }
+}
+
+/// One server link: register, show the code, answer requests, run sessions.
+async fn run_link(
+    link: &SignalLink,
+    st: &mut ClientState,
+    cmds: &mut mpsc::UnboundedReceiver<UiCommand>,
+    ui: UiHandle,
+) -> Result<Flow> {
+    if !send(link, Signal::Register).await {
+        return Ok(Flow::Lost);
+    }
+    loop {
+        tokio::select! {
+            msg = link.recv() => {
+                let Ok(Some(msg)) = msg else { return Ok(Flow::Lost) };
+                for action in signal::on_signal(st, msg) {
+                    let ok = match action {
+                        Action::Send(m) => send(link, m).await,
+                        Action::ShowCode(code) => {
+                            // For scripts (RUST_LOG=debug); the window shows it to the user.
+                            log::debug!("code: {code}");
+                            ui.update(Update::Code(code));
+                            true
+                        }
+                        Action::ShowRequest { req, controller } => {
+                            log::info!("request {req} from @{}", controller.login);
+                            ui.update(Update::Request(controller));
+                            true
+                        }
+                        Action::CloseRequest => {
+                            ui.update(Update::CloseRequest);
+                            true
+                        }
+                        Action::NewCode => send(link, Signal::Register).await,
+                    };
+                    if !ok {
+                        return Ok(Flow::Lost);
+                    }
+                }
+            }
+            cmd = cmds.recv() => {
+                let ok = match cmd {
+                    Some(UiCommand::Stop | UiCommand::Restarting) | None => return Ok(Flow::Quit),
+                    Some(UiCommand::Answer { allow: false }) => match st.take_approved() {
+                        Some(a) => {
+                            send(link, Signal::Answer { req: a.req, allow: false, addrs: vec![] }).await
+                                && send(link, Signal::Register).await
+                        }
+                        None => true,
+                    },
+                    Some(UiCommand::Report) => match st.take_approved() {
+                        Some(a) => send(link, Signal::Report { req: a.req }).await && send(link, Signal::Register).await,
+                        None => true,
+                    },
+                    Some(UiCommand::Answer { allow: true }) => match st.take_approved() {
+                        Some(a) => match session(link, st, a, cmds, ui).await? {
+                            End::Stopped | End::Restarting => return Ok(Flow::Quit),
+                            End::Done | End::Reported | End::NoShow => send(link, Signal::Register).await,
+                        },
+                        None => true,
+                    },
+                };
+                if !ok {
+                    return Ok(Flow::Lost);
+                }
+            }
+            _ = tokio::signal::ctrl_c() => return Ok(Flow::Quit),
+        }
+    }
+}
+
+/// Why a session ended without an error.
+enum End {
+    /// The controller left.
+    Done,
+    /// The user pressed Stop or Ctrl+C.
+    Stopped,
+    /// The user pressed Report in the banner.
+    Reported,
+    Restarting,
+    /// The controller never connected.
+    NoShow,
+}
+
+/// After Allow: listens, tells the server where, waits for the controller
+/// and shares the screen. The server hears how it ended.
+async fn session(
+    link: &SignalLink,
+    st: &ClientState,
+    a: Approved,
+    cmds: &mut mpsc::UnboundedReceiver<UiCommand>,
+    ui: UiHandle,
+) -> Result<End> {
+    let listener = Listener::bind(SocketAddr::from(([0, 0, 0, 0], 0)), st.identity())?;
+    let port = listener.local_addr().port();
+    let mut addrs = Vec::new();
+    if let Some(ip) = link.local_ip() {
+        addrs.push(SocketAddr::new(ip, port));
+    }
+    let loopback = SocketAddr::from(([127, 0, 0, 1], port));
+    if !addrs.contains(&loopback) {
+        addrs.push(loopback);
+    }
+    if !send(link, Signal::Answer { req: a.req, allow: true, addrs }).await {
+        return Ok(End::NoShow);
+    }
+    ui.update(Update::Status(format!("Waiting for @{} to connect…", a.controller.login)));
+
+    let end = match accept(&listener, &a, cmds).await {
+        Ok(session) => share(&session, &a, cmds, ui).await,
+        Err(end) => Ok(end),
     };
-    log::info!("controller connected");
-    ui::post(ui, WM_STATUS, 1);
+    let over = match &end {
+        Ok(End::Reported) => Signal::Report { req: a.req },
+        _ => Signal::SessionOver { req: a.req },
+    };
+    let _ = link.send(&over).await;
+    end
+}
+
+/// Waits for the controller that knows the session key.
+async fn accept(listener: &Listener, a: &Approved, cmds: &mut mpsc::UnboundedReceiver<UiCommand>) -> Result<Session, End> {
+    let wait = tokio::time::timeout(ACCEPT_TIMEOUT, listener.accept_authorized(&a.keys.auth));
+    tokio::pin!(wait);
+    loop {
+        tokio::select! {
+            r = &mut wait => {
+                return match r {
+                    Ok(Ok(s)) => Ok(s),
+                    Ok(Err(e)) => {
+                        log::warn!("controller did not connect: {e}");
+                        Err(End::NoShow)
+                    }
+                    Err(_) => {
+                        log::warn!("controller did not connect within {} s", ACCEPT_TIMEOUT.as_secs());
+                        Err(End::NoShow)
+                    }
+                };
+            }
+            cmd = cmds.recv() => match cmd {
+                // Nobody is connected to tell.
+                Some(UiCommand::Restarting) => return Err(End::Restarting),
+                Some(UiCommand::Stop) | None => return Err(End::Stopped),
+                Some(UiCommand::Report) => return Err(End::Reported),
+                Some(UiCommand::Answer { .. }) => {}
+            },
+            _ = tokio::signal::ctrl_c() => return Err(End::Stopped),
+        }
+    }
+}
+
+/// The Plan 2 session: capture, encode, stream, inject.
+async fn share(
+    session: &Session,
+    a: &Approved,
+    cmds: &mut mpsc::UnboundedReceiver<UiCommand>,
+    ui: UiHandle,
+) -> Result<End> {
+    log::info!("controller @{} connected", a.controller.login);
+    ui.update(Update::Banner(a.controller.login.clone()));
 
     let stop = Arc::new(AtomicBool::new(false));
     let want_key = Arc::new(AtomicBool::new(false));
@@ -177,17 +405,18 @@ async fn serve(addr: SocketAddr, mut cmds: mpsc::UnboundedReceiver<UiCommand>, u
     };
 
     let mut injector = Injector::new();
-    let result = stream(&session, &mut rx, &want_key, &monitor, &mut injector, &mut cmds).await;
+    let result = stream(session, &mut rx, &want_key, &monitor, &mut injector, cmds).await;
     // Whatever ended the session, nothing the controller held stays down.
     input::finish(&mut injector);
     stop.store(true, Ordering::SeqCst);
     drop(rx);
-    // Tell the controller (and wait until it was told) before this process exits.
+    // Tell the controller (and wait until it was told) before going on.
     let reason = match &result {
         Ok(End::Restarting) => {
             let _ = session.send(&Message::RestartingElevated).await;
             "restarting as administrator"
         }
+        Ok(End::Reported) => "reported",
         _ => "client closing",
     };
     session.shutdown(reason).await;
@@ -195,19 +424,22 @@ async fn serve(addr: SocketAddr, mut cmds: mpsc::UnboundedReceiver<UiCommand>, u
         .await
         .map_err(|e| anyhow::anyhow!("capture thread: {e}"))?
         .unwrap_or_else(|_| Err(anyhow::anyhow!("capture thread panicked")));
-    result.map(|_| ()).and(cap)
+    let end = result?;
+    cap?;
+    Ok(end)
 }
 
-/// Why a session ended without an error.
-enum End {
-    /// The controller left, the user pressed Stop or Ctrl+C.
-    Done,
-    Restarting,
+/// The connection to the controller ended (it closed, crashed or the network
+/// dropped): the session is over, and this client goes on with a new code.
+fn gone(e: featherdesk_net::NetError) -> End {
+    log::warn!("connection to the controller ended: {e}");
+    End::Done
 }
 
 /// Forwards encoded output to the controller and handles its requests.
-/// Ok when the controller left on purpose, the user pressed Stop or Ctrl+C,
-/// or the elevated copy took over.
+/// Ok when the controller left (on purpose or not), the user pressed Stop,
+/// Report or Ctrl+C, or the elevated copy took over; Err only when capture
+/// failed.
 async fn stream(
     session: &Session,
     rx: &mut mpsc::Receiver<PipelineOut>,
@@ -219,34 +451,45 @@ async fn stream(
     let mut notice = BlockNotice::new(BLOCK_NOTICE_EVERY);
     loop {
         tokio::select! {
-            out = rx.recv() => match out {
-                Some(PipelineOut::Config(s)) => session.send(&Message::VideoConfig { width: s.width, height: s.height }).await?,
-                Some(PipelineOut::Frame(f)) => session.send_frame(&f).await?,
-                None => bail!("capture stopped"),
-            },
-            msg = session.recv() => match msg.context("connection lost")? {
-                Some(Message::RequestKeyframe) => want_key.store(true, Ordering::SeqCst),
-                Some(Message::Input(ev)) => {
+            out = rx.recv() => {
+                let sent = match out {
+                    Some(PipelineOut::Config(s)) => session.send(&Message::VideoConfig { width: s.width, height: s.height }).await,
+                    Some(PipelineOut::Frame(f)) => session.send_frame(&f).await,
+                    None => bail!("capture stopped"),
+                };
+                if let Err(e) = sent {
+                    return Ok(gone(e));
+                }
+            }
+            msg = session.recv() => match msg {
+                Err(e) => return Ok(gone(e)),
+                Ok(Some(Message::RequestKeyframe)) => want_key.store(true, Ordering::SeqCst),
+                Ok(Some(Message::Input(ev))) => {
                     let m = *monitor.lock().unwrap();
                     if let Some(reply) = input::apply(injector, &ev, m, &mut notice, Instant::now()) {
-                        session.send(&reply).await?;
+                        if let Err(e) = session.send(&reply).await {
+                            return Ok(gone(e));
+                        }
                     }
                 }
-                Some(Message::Bye { reason }) => {
+                Ok(Some(Message::Bye { reason })) => {
                     log::info!("controller left: {reason}");
                     return Ok(End::Done);
                 }
-                Some(other) => log::debug!("ignoring {other:?}"),
-                None => {
+                Ok(Some(other)) => log::debug!("ignoring {other:?}"),
+                Ok(None) => {
                     log::info!("controller disconnected");
                     return Ok(End::Done);
                 }
             },
             cmd = cmds.recv() => match cmd {
                 Some(UiCommand::Restarting) => return Ok(End::Restarting),
-                Some(UiCommand::Stop) | None => return Ok(End::Done),
+                Some(UiCommand::Report) => return Ok(End::Reported),
+                Some(UiCommand::Stop) | None => return Ok(End::Stopped),
+                // A request dialog cannot be open during a session.
+                Some(UiCommand::Answer { .. }) => {}
             },
-            _ = tokio::signal::ctrl_c() => return Ok(End::Done),
+            _ = tokio::signal::ctrl_c() => return Ok(End::Stopped),
         }
     }
 }
@@ -296,4 +539,52 @@ fn capture_loop(
         next_tick = next_tick.max(now) + FRAME_INTERVAL;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+    use featherdesk_net::{Identity, connect};
+    use featherdesk_proto::VideoFrame;
+
+    /// The controller closes while frames are in flight (it does not read
+    /// them): the session is over, but nothing failed on this side.
+    #[tokio::test(flavor = "current_thread")]
+    async fn controller_leaving_mid_stream_is_a_clean_end() {
+        let id = Identity::generate();
+        let listener = Listener::bind("127.0.0.1:0".parse().unwrap(), &id).unwrap();
+        let addr = listener.local_addr();
+        let fp = id.fingerprint();
+        let controller = tokio::spawn(async move {
+            let s = connect(addr, fp).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let _ = s.send(&Message::Bye { reason: "controller closed".into() }).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            s.close("bye");
+        });
+        let session = listener.accept().await.unwrap();
+
+        let (tx, mut rx) = mpsc::channel::<PipelineOut>(2);
+        let feeder = tokio::spawn(async move {
+            let _ = tx.send(PipelineOut::Config(featherdesk_platform::Size { width: 1920, height: 1080 })).await;
+            for seq in 0.. {
+                let f = VideoFrame { seq, ts_us: seq * 33_000, keyframe: seq == 0, data: vec![7; 200_000] };
+                if tx.send(PipelineOut::Frame(f)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let (want_key, monitor) = (AtomicBool::new(false), Arc::new(Mutex::new(None)));
+        let mut injector = Injector::new();
+        let (_cmd_tx, mut cmds) = mpsc::unbounded_channel();
+        let end = tokio::time::timeout(
+            Duration::from_secs(10),
+            stream(&session, &mut rx, &want_key, &monitor, &mut injector, &mut cmds),
+        )
+        .await
+        .expect("stream did not end");
+        assert!(matches!(end, Ok(End::Done)), "got {:?}", end.map(|_| ()));
+        feeder.abort();
+        let _ = controller.await;
+    }
 }

@@ -1,0 +1,10 @@
+# featherdesk-server configuration. Copy to featherdesk-server.toml (git-ignored).
+
+# UDP address for the QUIC signal link.
+listen = "127.0.0.1:47100"
+# Created on first start; keep it, or apps must learn a new fingerprint.
+identity_file = "featherdesk-server.pem"
+# SQLite database (users, login tokens, reports).
+database = "featherdesk.db"
+# Client id of your GitHub OAuth app with Device Flow enabled (not a secret).
+github_client_id = "<your OAuth app client id>"

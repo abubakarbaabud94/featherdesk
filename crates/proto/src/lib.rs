@@ -4,9 +4,16 @@
 //! little-endian `u32` length. A video frame fills one QUIC uni-stream on its
 //! own, so it carries no prefix.
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u16 = 2;
+mod code;
+mod signal;
+
+pub use code::*;
+pub use signal::*;
+
+pub const PROTOCOL_VERSION: u16 = 3;
 pub const MAX_MESSAGE_LEN: usize = 8 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -69,17 +76,27 @@ pub enum ProtoError {
     Malformed(String),
 }
 
-pub fn encode_message(m: &Message) -> Vec<u8> {
-    let body = postcard::to_allocvec(m).expect("Message always serializes");
+/// Encodes any message with a little-endian `u32` length prefix.
+pub fn encode<T: Serialize>(m: &T) -> Vec<u8> {
+    let body = postcard::to_allocvec(m).expect("protocol types always serialize");
     let mut out = Vec::with_capacity(4 + body.len());
     out.extend_from_slice(&(body.len() as u32).to_le_bytes());
     out.extend_from_slice(&body);
     out
 }
 
+pub fn encode_message(m: &Message) -> Vec<u8> {
+    encode(m)
+}
+
 /// Decodes one length-prefixed message from the front of `buf`.
 /// Returns the message and the number of bytes it occupied.
 pub fn decode_message(buf: &[u8]) -> Result<(Message, usize), ProtoError> {
+    decode(buf)
+}
+
+/// Decodes one length-prefixed value of any protocol type.
+pub fn decode<T: DeserializeOwned>(buf: &[u8]) -> Result<(T, usize), ProtoError> {
     let Some(prefix) = buf.get(..4) else {
         return Err(ProtoError::Incomplete);
     };

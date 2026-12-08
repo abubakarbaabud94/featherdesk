@@ -1,9 +1,12 @@
 //! featherdesk transport: QUIC sessions where the controller pins the client's
 //! self-signed certificate by SHA-256 fingerprint.
 
+mod framed;
 mod identity;
+mod pake;
 mod secret;
 mod session;
+mod signal;
 mod verify;
 
 use std::net::SocketAddr;
@@ -15,10 +18,16 @@ use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
 pub use identity::{BadFingerprint, Fingerprint, Identity};
+pub use pake::{ClientPending, ControllerPake, PakeError, PakeKeys, client_respond};
 pub use secret::{BadSecret, Secret};
 pub use session::Session;
+pub use signal::{SignalIncoming, SignalLink, SignalListener, connect_signal};
+#[doc(hidden)]
+pub use signal::{SilentPeer, connect_silent};
 
 pub const ALPN: &[u8] = b"featherdesk/1";
+/// ALPN of the app ↔ server signal link; a session cannot open on it.
+pub const SIGNAL_ALPN: &[u8] = b"featherdesk-signal/1";
 /// Video frames a sender may have unread by the peer; more makes `send_frame` wait.
 pub const MAX_FRAMES_IN_FLIGHT: u32 = 2;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -58,11 +67,11 @@ fn transport() -> Arc<quinn::TransportConfig> {
     Arc::new(t)
 }
 
-fn other(e: impl std::fmt::Display) -> NetError {
+pub(crate) fn other(e: impl std::fmt::Display) -> NetError {
     NetError::Other(e.to_string())
 }
 
-const LISTENER_CLOSED: &str = "listener closed";
+pub(crate) const LISTENER_CLOSED: &str = "listener closed";
 /// How long a new connection has to send the session secret.
 const AUTH_WAIT: Duration = Duration::from_secs(5);
 
@@ -73,19 +82,7 @@ pub struct Listener {
 
 impl Listener {
     pub fn bind(addr: SocketAddr, id: &Identity) -> Result<Listener, NetError> {
-        let cert = CertificateDer::from(id.cert_der.clone());
-        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(id.key_der.clone()));
-        let mut tls = rustls::ServerConfig::builder_with_provider(provider())
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(other)?
-            .with_no_client_auth()
-            .with_single_cert(vec![cert], key)
-            .map_err(other)?;
-        tls.alpn_protocols = vec![ALPN.to_vec()];
-        let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).map_err(other)?));
-        cfg.transport_config(transport());
-        let endpoint = quinn::Endpoint::server(cfg, addr).map_err(other)?;
-        Ok(Listener { endpoint })
+        Ok(Listener { endpoint: server_endpoint(addr, id, ALPN)? })
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -124,6 +121,32 @@ impl Listener {
 
 /// The controller side: connects to a client whose certificate has fingerprint `expected`.
 pub async fn connect(addr: SocketAddr, expected: Fingerprint) -> Result<Session, NetError> {
+    let (endpoint, conn) = client_connect(addr, expected, ALPN).await?;
+    Session::open(endpoint, conn).await
+}
+
+/// A QUIC endpoint presenting `id`'s certificate and accepting only `alpn`.
+pub(crate) fn server_endpoint(addr: SocketAddr, id: &Identity, alpn: &[u8]) -> Result<quinn::Endpoint, NetError> {
+    let cert = CertificateDer::from(id.cert_der.clone());
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(id.key_der.clone()));
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(other)?
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .map_err(other)?;
+    tls.alpn_protocols = vec![alpn.to_vec()];
+    let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).map_err(other)?));
+    cfg.transport_config(transport());
+    quinn::Endpoint::server(cfg, addr).map_err(other)
+}
+
+/// Connects to `addr`, pinning its certificate to `expected`, speaking `alpn`.
+pub(crate) async fn client_connect(
+    addr: SocketAddr,
+    expected: Fingerprint,
+    alpn: &[u8],
+) -> Result<(quinn::Endpoint, quinn::Connection), NetError> {
     let verifier = Arc::new(verify::PinnedVerifier::new(expected, provider()));
     let mismatched = verifier.mismatched.clone();
     let mut tls = rustls::ClientConfig::builder_with_provider(provider())
@@ -132,7 +155,7 @@ pub async fn connect(addr: SocketAddr, expected: Fingerprint) -> Result<Session,
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
-    tls.alpn_protocols = vec![ALPN.to_vec()];
+    tls.alpn_protocols = vec![alpn.to_vec()];
     let mut cfg = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).map_err(other)?));
     cfg.transport_config(transport());
 
@@ -140,10 +163,9 @@ pub async fn connect(addr: SocketAddr, expected: Fingerprint) -> Result<Session,
     let mut endpoint = quinn::Endpoint::client(bind).map_err(other)?;
     endpoint.set_default_client_config(cfg);
     let connecting = endpoint.connect(addr, "featherdesk").map_err(other)?;
-    let conn = match connecting.await {
-        Ok(c) => c,
-        Err(_) if mismatched.load(Ordering::SeqCst) => return Err(NetError::FingerprintMismatch),
-        Err(e) => return Err(session::conn_err(e)),
-    };
-    Session::open(endpoint, conn).await
+    match connecting.await {
+        Ok(c) => Ok((endpoint, c)),
+        Err(_) if mismatched.load(Ordering::SeqCst) => Err(NetError::FingerprintMismatch),
+        Err(e) => Err(session::conn_err(e)),
+    }
 }

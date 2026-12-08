@@ -1,25 +1,17 @@
-use featherdesk_proto::{
-    MAX_MESSAGE_LEN, Message, PROTOCOL_VERSION, ProtoError, VideoFrame, decode_frame, decode_message,
-    encode_frame, encode_message,
-};
+use featherdesk_proto::{MAX_MESSAGE_LEN, Message, PROTOCOL_VERSION, ProtoError, VideoFrame, decode_frame, encode_frame};
 use tokio::sync::Mutex;
 
 use crate::NetError;
+use crate::framed::Framed;
 
 /// One encrypted connection between a client and a controller: a control
 /// bi-stream for `Message`s plus one uni-stream per video frame.
 pub struct Session {
     endpoint: quinn::Endpoint,
     conn: quinn::Connection,
-    send: Mutex<quinn::SendStream>,
-    recv: Mutex<Reader>,
+    ctl: Framed,
     /// The video frame being received; kept across cancelled `recv_frame` calls.
     frame: Mutex<Option<(quinn::RecvStream, Vec<u8>)>>,
-}
-
-struct Reader {
-    stream: quinn::RecvStream,
-    buf: Vec<u8>,
 }
 
 impl Session {
@@ -45,8 +37,7 @@ impl Session {
         Session {
             endpoint,
             conn,
-            send: Mutex::new(send),
-            recv: Mutex::new(Reader { stream: recv, buf: Vec::new() }),
+            ctl: Framed::new(send, recv),
             frame: Mutex::new(None),
         }
     }
@@ -70,30 +61,12 @@ impl Session {
     }
 
     pub async fn send(&self, m: &Message) -> Result<(), NetError> {
-        let bytes = encode_message(m);
-        self.send.lock().await.write_all(&bytes).await.map_err(write_err)
+        self.ctl.send(m).await
     }
 
     /// Next control message; `None` when the peer closed cleanly.
     pub async fn recv(&self) -> Result<Option<Message>, NetError> {
-        let mut r = self.recv.lock().await;
-        loop {
-            match decode_message(&r.buf) {
-                Ok((m, used)) => {
-                    r.buf.drain(..used);
-                    return Ok(Some(m));
-                }
-                Err(ProtoError::Incomplete) => {}
-                Err(e) => return Err(e.into()),
-            }
-            let mut chunk = [0u8; 16 * 1024];
-            match r.stream.read(&mut chunk).await {
-                Ok(Some(n)) => r.buf.extend_from_slice(&chunk[..n]),
-                Ok(None) => return Ok(None),
-                Err(quinn::ReadError::ConnectionLost(e)) => return clean_or_err(e),
-                Err(e) => return Err(NetError::Closed(e.to_string())),
-            }
-        }
+        self.ctl.recv().await
     }
 
     pub async fn send_frame(&self, f: &VideoFrame) -> Result<(), NetError> {
@@ -144,13 +117,7 @@ impl Session {
         let wait = std::time::Duration::from_secs(1);
         // Closing the connection drops unsent stream data: finish the control
         // stream first and wait until the peer acknowledged all of it.
-        let _ = tokio::time::timeout(wait, async {
-            let mut s = self.send.lock().await;
-            if s.finish().is_ok() {
-                let _ = s.stopped().await;
-            }
-        })
-        .await;
+        self.ctl.finish(wait).await;
         self.close(reason);
         let _ = tokio::time::timeout(wait, self.endpoint.wait_idle()).await;
     }
@@ -161,7 +128,7 @@ impl Session {
 }
 
 /// A peer that called `close` ended the session on purpose: report `None`.
-fn clean_or_err<T>(e: quinn::ConnectionError) -> Result<Option<T>, NetError> {
+pub(crate) fn clean_or_err<T>(e: quinn::ConnectionError) -> Result<Option<T>, NetError> {
     match e {
         quinn::ConnectionError::ApplicationClosed(_) | quinn::ConnectionError::LocallyClosed => Ok(None),
         other => Err(conn_err(other)),
@@ -175,7 +142,7 @@ pub(crate) fn conn_err(e: quinn::ConnectionError) -> NetError {
     }
 }
 
-fn write_err(e: quinn::WriteError) -> NetError {
+pub(crate) fn write_err(e: quinn::WriteError) -> NetError {
     match e {
         quinn::WriteError::ConnectionLost(c) => conn_err(c),
         other => NetError::Closed(other.to_string()),

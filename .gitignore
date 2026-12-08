@@ -5,3 +5,9 @@ target/
 *.log
 config.local.toml
 .superpowers/
+
+# Server state and config (never commit)
+*.db
+*.db-journal
+*.pem
+featherdesk-server.toml

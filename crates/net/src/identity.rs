@@ -20,6 +20,24 @@ impl Identity {
     pub fn fingerprint(&self) -> Fingerprint {
         Fingerprint::of(&self.cert_der)
     }
+
+    /// The certificate and key as PEM text (a CERTIFICATE and a PRIVATE KEY
+    /// block), for a server that keeps its identity across restarts.
+    pub fn to_pem(&self) -> String {
+        pem::encode_many(&[
+            pem::Pem::new("CERTIFICATE", self.cert_der.clone()),
+            pem::Pem::new("PRIVATE KEY", self.key_der.clone()),
+        ])
+    }
+
+    pub fn from_pem(text: &str) -> Result<Identity, crate::NetError> {
+        let blocks = pem::parse_many(text).map_err(crate::other)?;
+        let find = |tag: &str| blocks.iter().find(|b| b.tag() == tag).map(|b| b.contents().to_vec());
+        match (find("CERTIFICATE"), find("PRIVATE KEY")) {
+            (Some(cert_der), Some(key_der)) => Ok(Identity { cert_der, key_der }),
+            _ => Err(crate::NetError::Other("identity file needs a CERTIFICATE and a PRIVATE KEY".into())),
+        }
+    }
 }
 
 /// SHA-256 of an end-entity certificate's DER bytes.
@@ -65,5 +83,18 @@ impl FromStr for Fingerprint {
             *byte = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).map_err(|_| BadFingerprint)?;
         }
         Ok(Fingerprint(out))
+    }
+}
+
+#[cfg(test)]
+mod pem_tests {
+    use super::*;
+
+    #[test]
+    fn identity_pem_roundtrip() {
+        let id = Identity::generate();
+        let back = Identity::from_pem(&id.to_pem()).unwrap();
+        assert_eq!(back.fingerprint(), id.fingerprint());
+        assert!(Identity::from_pem("not a pem file").is_err());
     }
 }

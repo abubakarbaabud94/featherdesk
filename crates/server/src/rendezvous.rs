@@ -1,0 +1,337 @@
+//! Meets controllers and clients by session ID and forwards their signals.
+//! The server only routes: it never sees the code's secret or any content.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use featherdesk_net::{NetError, SignalLink, SignalListener};
+use featherdesk_proto::{GoneReason, Profile, Signal, is_valid_id};
+use ring::rand::{SecureRandom, SystemRandom};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+
+use crate::github::GitHub;
+use crate::login;
+use crate::store::Store;
+
+type Tx = UnboundedSender<Signal>;
+
+struct ClientEntry {
+    tx: Tx,
+    /// The one request this client is answering or in session with.
+    busy: Option<u64>,
+}
+
+#[derive(PartialEq)]
+enum ReqState {
+    /// PAKE or Allow pending.
+    Pending,
+    /// Allowed: a session may be running until `SessionOver`.
+    Allowed,
+}
+
+struct ReqEntry {
+    client_id: u32,
+    client_ip: IpAddr,
+    controller: Tx,
+    github_id: u64,
+    login: String,
+    state: ReqState,
+}
+
+#[derive(Default)]
+struct Inner {
+    clients: HashMap<u32, ClientEntry>,
+    requests: HashMap<u64, ReqEntry>,
+}
+
+/// Shared routing state of one server.
+#[derive(Clone)]
+pub struct Registry {
+    inner: Arc<Mutex<Inner>>,
+    next_req: Arc<AtomicU64>,
+    store: Arc<Mutex<Store>>,
+}
+
+fn random_id(taken: &HashMap<u32, ClientEntry>) -> u32 {
+    let rng = SystemRandom::new();
+    loop {
+        let mut b = [0u8; 4];
+        rng.fill(&mut b).expect("system randomness");
+        let id = 100_000_000 + u32::from_le_bytes(b) % 900_000_000;
+        if is_valid_id(id) && !taken.contains_key(&id) {
+            return id;
+        }
+    }
+}
+
+impl Registry {
+    pub fn new(store: Arc<Mutex<Store>>) -> Registry {
+        Registry { inner: Arc::default(), next_req: Arc::new(AtomicU64::new(1)), store }
+    }
+
+    /// Ends a request that has not been allowed yet, telling the controller.
+    fn drop_request(inner: &mut Inner, req: u64, to_controller: Option<Signal>) {
+        if let Some(r) = inner.requests.remove(&req) {
+            if let Some(c) = inner.clients.get_mut(&r.client_id) {
+                if c.busy == Some(req) {
+                    c.busy = None;
+                }
+            }
+            if let Some(m) = to_controller {
+                let _ = r.controller.send(m);
+            }
+        }
+    }
+
+    /// Gives the client a fresh ID, freeing its old one (and anything pending on it).
+    fn register(&self, old: Option<u32>, tx: &Tx) -> u32 {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(old) = old {
+            self.forget_client(&mut inner, old);
+        }
+        let id = random_id(&inner.clients);
+        inner.clients.insert(id, ClientEntry { tx: tx.clone(), busy: None });
+        id
+    }
+
+    fn forget_client(&self, inner: &mut Inner, id: u32) {
+        if let Some(c) = inner.clients.remove(&id) {
+            if let Some(req) = c.busy {
+                // After Allow the two are in their direct session: nothing to tell.
+                let pending = inner.requests.get(&req).is_some_and(|r| r.state == ReqState::Pending);
+                let tell = pending.then_some(Signal::Gone { reason: GoneReason::Closed });
+                Registry::drop_request(inner, req, tell);
+            }
+        }
+    }
+
+    /// A message from client `id` about one of its requests.
+    fn from_client(&self, id: u32, client_addr: SocketAddr, m: Signal) {
+        let mut inner = self.inner.lock().unwrap();
+        let req_of = |m: &Signal| match m {
+            Signal::PakeReply { req, .. }
+            | Signal::Abandon { req }
+            | Signal::Answer { req, .. }
+            | Signal::Report { req }
+            | Signal::SessionOver { req } => Some(*req),
+            _ => None,
+        };
+        let Some(req) = req_of(&m) else {
+            log::debug!("client {id}: unexpected {m:?}");
+            return;
+        };
+        match inner.requests.get(&req) {
+            Some(r) if r.client_id == id => {}
+            _ => return, // not this client's request (or already over)
+        }
+        match m {
+            Signal::PakeReply { pake, confirm, fingerprint, .. } => {
+                let _ = inner.requests[&req].controller.send(Signal::ClientPake { pake, confirm, fingerprint });
+            }
+            Signal::Abandon { .. } => {
+                log::info!("controller @{} → {id}: wrong code", inner.requests[&req].login);
+                Registry::drop_request(&mut inner, req, Some(Signal::Gone { reason: GoneReason::WrongCode }));
+            }
+            Signal::Answer { allow: true, mut addrs, .. } => {
+                // Add the address the server sees, on the port the client listens on.
+                if let Some(port) = addrs.first().map(|a| a.port()) {
+                    let seen = SocketAddr::new(client_addr.ip(), port);
+                    if !addrs.contains(&seen) {
+                        addrs.push(seen);
+                    }
+                }
+                let r = inner.requests.get_mut(&req).expect("checked above");
+                r.state = ReqState::Allowed;
+                log::info!("controller @{} → {id}: allowed", r.login);
+                let _ = r.controller.send(Signal::Allowed { addrs });
+            }
+            Signal::Answer { allow: false, .. } => {
+                log::info!("controller @{} → {id}: denied", inner.requests[&req].login);
+                Registry::drop_request(&mut inner, req, Some(Signal::Denied));
+            }
+            Signal::Report { .. } => {
+                let r = &inner.requests[&req];
+                log::info!("controller @{} → {id}: reported", r.login);
+                if let Err(e) = self.store.lock().unwrap().add_report(r.github_id, r.client_ip) {
+                    log::warn!("storing a report: {e:#}");
+                }
+                Registry::drop_request(&mut inner, req, Some(Signal::Denied));
+            }
+            Signal::SessionOver { .. } => Registry::drop_request(&mut inner, req, None),
+            _ => unreachable!("filtered above"),
+        }
+    }
+
+    /// `Connect` from a logged-in controller. Returns the new request.
+    fn connect(&self, id: u32, pake: Vec<u8>, ctl: &Tx, profile: &Profile, client_ip_of: impl Fn(u32) -> Option<IpAddr>) -> Option<u64> {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(client) = inner.clients.get_mut(&id) else {
+            let _ = ctl.send(Signal::NoSuchCode);
+            return None;
+        };
+        if client.busy.is_some() {
+            log::info!("controller @{} → {id}: busy", profile.login);
+            let _ = ctl.send(Signal::Busy);
+            return None;
+        }
+        let req = self.next_req.fetch_add(1, Ordering::Relaxed);
+        client.busy = Some(req);
+        let _ = client.tx.send(Signal::Request { req, pake, controller: profile.clone() });
+        let client_ip = client_ip_of(id).unwrap_or(IpAddr::from([0, 0, 0, 0]));
+        inner.requests.insert(
+            req,
+            ReqEntry { client_id: id, client_ip, controller: ctl.clone(), github_id: profile.github_id, login: profile.login.clone(), state: ReqState::Pending },
+        );
+        Some(req)
+    }
+
+    fn to_client(&self, req: u64, m: impl FnOnce(u64) -> Signal) {
+        let inner = self.inner.lock().unwrap();
+        if let Some(r) = inner.requests.get(&req) {
+            if let Some(c) = inner.clients.get(&r.client_id) {
+                let _ = c.tx.send(m(req));
+            }
+        }
+    }
+
+    /// The controller cancelled or left: a request not yet allowed ends.
+    fn controller_left(&self, req: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.requests.get(&req).is_some_and(|r| r.state == ReqState::Pending) {
+            let client_id = inner.requests[&req].client_id;
+            if let Some(c) = inner.clients.get(&client_id) {
+                let _ = c.tx.send(Signal::Cancelled { req });
+            }
+            Registry::drop_request(&mut inner, req, None);
+        }
+    }
+}
+
+/// Client IPs by ID, for reports (kept beside the registry so `connect`
+/// does not need the client's link).
+#[derive(Clone, Default)]
+struct ClientIps(Arc<Mutex<HashMap<u32, IpAddr>>>);
+
+/// Sends queued signals and returns the next one from the link.
+async fn next(link: &SignalLink, rx: &mut UnboundedReceiver<Signal>) -> Result<Option<Signal>, NetError> {
+    loop {
+        tokio::select! {
+            m = link.recv() => return m,
+            out = rx.recv() => match out {
+                Some(m) => link.send(&m).await?,
+                None => return Ok(None),
+            },
+        }
+    }
+}
+
+async fn client_task(link: SignalLink, reg: Registry, ips: ClientIps) {
+    let addr = link.remote_addr();
+    let (tx, mut rx) = unbounded_channel();
+    let mut id = None;
+    let mut first = Some(Signal::Register);
+    loop {
+        let m = match first.take() {
+            Some(m) => Ok(Some(m)),
+            None => next(&link, &mut rx).await,
+        };
+        match m {
+            Ok(Some(Signal::Register)) => {
+                let new = reg.register(id, &tx);
+                if let Some(old) = id {
+                    ips.0.lock().unwrap().remove(&old);
+                }
+                ips.0.lock().unwrap().insert(new, addr.ip());
+                log::info!("client {new} registered");
+                id = Some(new);
+                if link.send(&Signal::Registered { id: new }).await.is_err() {
+                    break;
+                }
+            }
+            Ok(Some(m)) => {
+                if let Some(id) = id {
+                    reg.from_client(id, addr, m);
+                }
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    if let Some(id) = id {
+        let mut inner = reg.inner.lock().unwrap();
+        reg.forget_client(&mut inner, id);
+        ips.0.lock().unwrap().remove(&id);
+        log::info!("client {id} left");
+    }
+}
+
+async fn controller_task(link: SignalLink, profile: Profile, reg: Registry, ips: ClientIps) {
+    let (tx, mut rx) = unbounded_channel();
+    let mut req: Option<u64> = None;
+    loop {
+        match next(&link, &mut rx).await {
+            Ok(Some(Signal::Connect { id, pake })) => {
+                if let Some(old) = req.take() {
+                    reg.controller_left(old);
+                }
+                let lookup = |id| ips.0.lock().unwrap().get(&id).copied();
+                req = reg.connect(id, pake, &tx, &profile, lookup);
+            }
+            Ok(Some(Signal::ControllerConfirm { confirm })) => {
+                if let Some(r) = req {
+                    reg.to_client(r, |req| Signal::PakeConfirm { req, confirm });
+                }
+            }
+            Ok(Some(Signal::Cancel)) => {
+                if let Some(r) = req.take() {
+                    reg.controller_left(r);
+                }
+            }
+            Ok(Some(other)) => log::debug!("controller @{}: unexpected {other:?}", profile.login),
+            Ok(None) | Err(_) => break,
+        }
+    }
+    if let Some(r) = req {
+        reg.controller_left(r);
+    }
+}
+
+/// How long an app has, after Hello, to say what it is.
+const FIRST_MESSAGE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Serves apps on `listener` until it closes.
+pub async fn serve_on(listener: SignalListener, gh: Arc<dyn GitHub>, store: Arc<Mutex<Store>>) {
+    let reg = Registry::new(store.clone());
+    let ips = ClientIps::default();
+    loop {
+        let incoming = match listener.incoming().await {
+            Ok(i) => i,
+            Err(_) => return, // the listener closed
+        };
+        let (reg, ips, gh, store) = (reg.clone(), ips.clone(), gh.clone(), store.clone());
+        // Each handshake in its own task: a slow or silent peer holds up no one.
+        tokio::spawn(async move {
+            let link = match incoming.finish().await {
+                Ok(l) => l,
+                Err(e) => return log::debug!("refused a connection: {e}"),
+            };
+            let first = match tokio::time::timeout(FIRST_MESSAGE_WAIT, link.recv()).await {
+                Ok(Ok(Some(m))) => m,
+                _ => return link.close("no first message"),
+            };
+            match first {
+                Signal::Register => client_task(link, reg, ips).await,
+                m @ (Signal::Resume { .. } | Signal::StartLogin) => match login::run(&link, m, gh.as_ref(), &store).await {
+                    Ok(Some((_user, profile))) => controller_task(link, profile, reg, ips).await,
+                    Ok(None) => link.shutdown("login ended").await,
+                    Err(e) => log::warn!("login: {e:#}"),
+                },
+                other => {
+                    let _ = link.send(&Signal::Error { reason: format!("unexpected first message {other:?}") }).await;
+                    link.shutdown("protocol error").await;
+                }
+            }
+        });
+    }
+}

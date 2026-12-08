@@ -39,7 +39,9 @@ pub fn apply(
     if let (InputEvent::MouseMove { .. }, Some(m)) = (ev, monitor) {
         sink.set_monitor(m);
     }
-    match sink.inject(ev) {
+    let r = sink.inject(ev);
+    log::debug!("input {ev:?}: {r:?}");
+    match r {
         Injected::Blocked if notice.should_send(now) => {
             log::info!("input blocked: an administrator window or the secure desktop is in front");
             Some(Message::InputBlocked)

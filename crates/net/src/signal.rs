@@ -6,7 +6,7 @@ use std::net::{IpAddr, SocketAddr, UdpSocket};
 use featherdesk_proto::{SIGNAL_VERSION, Signal};
 
 use crate::framed::Framed;
-use crate::{Fingerprint, Identity, LISTENER_CLOSED, NetError, SIGNAL_ALPN, client_connect, server_endpoint, session};
+use crate::{Fingerprint, Identity, LISTENER_CLOSED, NetError, Peer, SIGNAL_ALPN, client_connect, server_endpoint, session};
 
 pub struct SignalLink {
     _endpoint: quinn::Endpoint,
@@ -15,7 +15,7 @@ pub struct SignalLink {
 }
 
 impl SignalLink {
-    async fn open(endpoint: quinn::Endpoint, conn: quinn::Connection) -> Result<SignalLink, NetError> {
+    pub(crate) async fn open(endpoint: quinn::Endpoint, conn: quinn::Connection) -> Result<SignalLink, NetError> {
         let (send, recv) = conn.open_bi().await.map_err(session::conn_err)?;
         let link = SignalLink { _endpoint: endpoint, conn, ctl: Framed::new(send, recv) };
         link.send(&Signal::Hello { version: SIGNAL_VERSION }).await?;
@@ -140,8 +140,8 @@ impl SignalIncoming {
 
 /// The app side: connects to the server whose certificate has fingerprint `server`.
 pub async fn connect_signal(addr: SocketAddr, server: Fingerprint) -> Result<SignalLink, NetError> {
-    let (endpoint, conn) = client_connect(addr, server, SIGNAL_ALPN).await?;
-    SignalLink::open(endpoint, conn).await
+    let bind: SocketAddr = if addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" }.parse().unwrap();
+    Peer::bind(bind)?.signal(addr, server).await
 }
 
 /// A peer that completes the QUIC handshake on the signal ALPN and then says
@@ -154,6 +154,8 @@ pub struct SilentPeer {
 
 #[doc(hidden)]
 pub async fn connect_silent(addr: SocketAddr, server: Fingerprint) -> Result<SilentPeer, NetError> {
-    let (endpoint, conn) = client_connect(addr, server, SIGNAL_ALPN).await?;
+    let bind: SocketAddr = if addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" }.parse().unwrap();
+    let endpoint = quinn::Endpoint::client(bind).map_err(crate::other)?;
+    let conn = client_connect(&endpoint, addr, server, SIGNAL_ALPN).await?;
     Ok(SilentPeer { _endpoint: endpoint, _conn: conn })
 }

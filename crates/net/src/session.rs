@@ -63,6 +63,12 @@ impl Session {
         }
     }
 
+    /// Controller side: proves it knows the client's session secret. Send
+    /// this first; the client ignores the connection otherwise.
+    pub async fn authenticate(&self, secret: &crate::Secret) -> Result<(), NetError> {
+        self.send(&Message::Auth { secret: secret.0 }).await
+    }
+
     pub async fn send(&self, m: &Message) -> Result<(), NetError> {
         let bytes = encode_message(m);
         self.send.lock().await.write_all(&bytes).await.map_err(write_err)

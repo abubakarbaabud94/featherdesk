@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use featherdesk_net::{Fingerprint, Session, connect};
+use featherdesk_net::{Fingerprint, Secret, Session, connect};
 use featherdesk_platform::windows::{D3DDevice, GpuFrame, MfDecoder, Renderer, set_dpi_aware};
 use featherdesk_platform::{Decoder, Size};
 use featherdesk_proto::{InputEvent, Message, MouseButton, VideoFrame};
@@ -43,15 +43,16 @@ fn main() {
     }
 }
 
-fn parse_args() -> Result<(SocketAddr, Fingerprint)> {
-    let (mut addr, mut fp) = (None, None);
+fn parse_args() -> Result<(SocketAddr, Fingerprint, Secret)> {
+    let (mut addr, mut fp, mut secret) = (None, None, None);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--connect" => addr = Some(args.next().context("--connect needs <ip:port>")?),
             "--fingerprint" => fp = Some(args.next().context("--fingerprint needs 64 hex characters")?),
+            "--secret" => secret = Some(args.next().context("--secret needs 32 hex characters")?),
             "-h" | "--help" => {
-                println!("usage: featherdesk --connect <ip:port> --fingerprint <64 hex>");
+                println!("usage: featherdesk --connect <ip:port> --fingerprint <64 hex> --secret <32 hex>");
                 std::process::exit(0);
             }
             other => bail!("unknown argument: {other}"),
@@ -59,7 +60,8 @@ fn parse_args() -> Result<(SocketAddr, Fingerprint)> {
     }
     let addr = addr.context("missing --connect <ip:port>")?;
     let fp = fp.context("missing --fingerprint <64 hex>")?;
-    Ok((addr.parse().with_context(|| format!("bad address: {addr}"))?, fp.parse()?))
+    let secret = secret.context("missing --secret <32 hex> (the client prints it)")?;
+    Ok((addr.parse().with_context(|| format!("bad address: {addr}"))?, fp.parse()?, secret.parse()?))
 }
 
 fn client(hwnd: windows::Win32::Foundation::HWND) -> Size {
@@ -68,7 +70,7 @@ fn client(hwnd: windows::Win32::Foundation::HWND) -> Size {
 }
 
 fn run() -> Result<()> {
-    let (addr, fingerprint) = parse_args()?;
+    let (addr, fingerprint, secret) = parse_args()?;
     set_dpi_aware();
     let title = format!("featherdesk — {addr}");
     let hwnd = window::create(&title, 1280, 720)?;
@@ -89,7 +91,7 @@ fn run() -> Result<()> {
         let hwnd = SendHwnd(hwnd);
         std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
-            let reason = rt.block_on(network(addr, fingerprint, frame_tx, cmd_tx, cmd_rx, hwnd));
+            let reason = rt.block_on(network(addr, fingerprint, secret, frame_tx, cmd_tx, cmd_rx, hwnd));
             *ended.lock().unwrap() = reason;
             window::post(hwnd, WM_ENDED);
         })
@@ -245,6 +247,7 @@ impl Ui {
 async fn network(
     addr: SocketAddr,
     fingerprint: Fingerprint,
+    secret: Secret,
     frames: SyncSender<VideoFrame>,
     cmd_tx: UnboundedSender<Command>,
     mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<Command>,
@@ -254,6 +257,9 @@ async fn network(
         Ok(s) => s,
         Err(e) => return Some(e.to_string()),
     };
+    if let Err(e) = session.authenticate(&secret).await {
+        return Some(e.to_string());
+    }
     log::info!("connected to {addr}");
     loop {
         tokio::select! {

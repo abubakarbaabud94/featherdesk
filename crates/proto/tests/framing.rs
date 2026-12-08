@@ -74,6 +74,7 @@ fn input_messages_roundtrip() {
     let mut msgs: Vec<Message> = events.iter().map(|e| Message::Input(*e)).collect();
     msgs.push(Message::InputBlocked);
     msgs.push(Message::RestartingElevated);
+    msgs.push(Message::Auth { secret: [7; 16] });
     for m in msgs {
         let enc = encode_message(&m);
         let (dec, consumed) = decode_message(&enc).unwrap();

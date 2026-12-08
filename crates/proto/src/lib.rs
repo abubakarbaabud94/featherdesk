@@ -24,6 +24,8 @@ pub enum Message {
     /// Client → controller: the client is relaunching as administrator and
     /// this session is about to end.
     RestartingElevated,
+    /// Controller → client, first after Hello: the client's one-time secret.
+    Auth { secret: [u8; 16] },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]

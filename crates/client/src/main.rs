@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use featherdesk_net::{Identity, Listener, Session};
+use featherdesk_net::{Identity, Listener, Secret, Session};
 use featherdesk_platform::windows::{D3DDevice, DxgiCapturer, Injector, MfEncoder, set_dpi_aware};
 use featherdesk_platform::{Capturer, Rect};
 use featherdesk_proto::Message;
@@ -135,14 +135,21 @@ fn bind(addr: SocketAddr, id: &Identity) -> Result<Listener> {
 async fn serve(addr: SocketAddr, mut cmds: mpsc::UnboundedReceiver<UiCommand>, ui: SendHwnd) -> Result<()> {
     let id = Identity::generate();
     let listener = bind(addr, &id)?;
+    let secret = Secret::generate();
     if !addr.ip().is_loopback() {
-        println!("warning: anyone who has the fingerprint can view and control this PC");
+        println!("warning: anyone who can reach this port and has the secret below can view and control this PC");
     }
     println!("fingerprint: {}", id.fingerprint());
+    println!("secret: {secret}");
     println!("listening on {}", listener.local_addr());
+    println!(
+        "connect with: featherdesk --connect {} --fingerprint {} --secret {secret}",
+        listener.local_addr(),
+        id.fingerprint()
+    );
 
     let session = tokio::select! {
-        s = listener.accept() => s?,
+        s = listener.accept_authorized(&secret) => s?,
         _ = tokio::signal::ctrl_c() => return Ok(()),
         // Stop, or the elevated copy started: nobody is connected to tell.
         _ = cmds.recv() => return Ok(()),

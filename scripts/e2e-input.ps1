@@ -46,7 +46,8 @@ Start-Sleep 3
 $env:RUST_LOG = "featherdesk_client=debug,info"
 $c = Start-Process "$Repo\target\release\featherdesk-client.exe" -RedirectStandardOutput "$Log\c.out" -RedirectStandardError "$Log\c.err" -PassThru -WindowStyle Hidden
 $fp = $null; for ($i = 0; $i -lt 50 -and -not $fp; $i++) { Start-Sleep -Milliseconds 100; $m = Select-String -Path "$Log\c.out" -Pattern "fingerprint: (\w+)" -ErrorAction SilentlyContinue; if ($m) { $fp = $m.Matches[0].Groups[1].Value } }
-$k = Start-Process "$Repo\target\release\featherdesk.exe" -ArgumentList "--connect","127.0.0.1:47000","--fingerprint",$fp -PassThru -NoNewWindow -RedirectStandardError "$Log\k.err"
+$secret = (Select-String -Path "$Log\c.out" -Pattern "secret: (\w+)").Matches[0].Groups[1].Value
+$k = Start-Process "$Repo\target\release\featherdesk.exe" -ArgumentList "--connect","127.0.0.1:47000","--fingerprint",$fp,"--secret",$secret -PassThru -NoNewWindow -RedirectStandardError "$Log\k.err"
 Start-Sleep 3
 $k.Refresh(); $kh = $k.MainWindowHandle
 $ch = [W]::FindWindow("featherdesk.client", $null)

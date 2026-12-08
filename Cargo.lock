@@ -290,6 +290,7 @@ dependencies = [
  "log",
  "quinn",
  "rcgen",
+ "ring",
  "rustls",
  "sha2",
  "thiserror",

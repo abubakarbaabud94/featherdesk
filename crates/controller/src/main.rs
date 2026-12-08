@@ -102,7 +102,11 @@ fn run() -> Result<()> {
         Event::Frames => ui.on_frames(&mut decoder, &mut renderer),
         Event::MouseMove { x, y, captured } => ui.on_mouse_move(x, y, captured, client(hwnd)),
         Event::MouseButton { button, down, x, y } => ui.on_button(button, down, x, y, client(hwnd)),
-        Event::Input(ev) => ui.send(ev),
+        Event::Input(ev) => {
+            if input::window_forwards(&ev, hook::enabled()) {
+                ui.send(ev);
+            }
+        }
         Event::FocusLost => ui.on_focus_lost(),
         Event::TogglePassthrough => {
             hook::set_enabled(!hook::enabled());

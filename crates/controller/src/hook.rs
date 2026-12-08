@@ -2,6 +2,7 @@
 //! Windows acts on those keys before any window sees them; the hook catches
 //! them while this window is in front and the toggle is on.
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use featherdesk_proto::InputEvent;
@@ -9,11 +10,12 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::input::hook_forwards;
+use crate::input::HookFilter;
 use crate::window::{SendHwnd, WM_HOOKKEY, post_with};
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
+static FILTER: Mutex<HookFilter> = Mutex::new(HookFilter { swallowed: Vec::new() });
 
 /// Packs a key event into a message `wparam`: scan | extended << 16 | down << 17.
 pub fn pack(scan: u16, extended: bool, down: bool) -> usize {
@@ -40,15 +42,17 @@ pub fn enabled() -> bool {
 }
 
 extern "system" fn proc_(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 && ENABLED.load(Ordering::SeqCst) {
+    if code == HC_ACTION as i32 {
         let k = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        let ours = HWND(WINDOW.load(Ordering::SeqCst) as *mut _);
-        let injected = k.flags.0 & LLKHF_INJECTED.0 != 0;
-        if !injected && unsafe { GetForegroundWindow() } == ours {
+        // Input the local featherdesk client injected (loopback) is never touched.
+        if k.flags.0 & LLKHF_INJECTED.0 == 0 {
+            let ours = HWND(WINDOW.load(Ordering::SeqCst) as *mut _);
+            let active = ENABLED.load(Ordering::SeqCst) && unsafe { GetForegroundWindow() } == ours;
             let alt = k.flags.0 & LLKHF_ALTDOWN.0 != 0;
             let ctrl = unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) } as u16 & 0x8000 != 0;
-            if hook_forwards(k.vkCode, alt, ctrl) {
-                let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+            let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+            let forward = FILTER.lock().map(|mut f| f.decide(k.vkCode, down, alt, ctrl, active)).unwrap_or(false);
+            if forward {
                 let extended = k.flags.0 & LLKHF_EXTENDED.0 != 0;
                 post_with(SendHwnd(ours), WM_HOOKKEY, pack(k.scanCode as u16, extended, down));
                 return LRESULT(1); // swallowed locally

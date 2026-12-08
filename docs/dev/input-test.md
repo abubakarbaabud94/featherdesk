@@ -7,8 +7,8 @@ loopback (client and controller on the same PC), release build, 2026-12-08.
 
 | Check | Result |
 |---|---|
-| `cargo test --workspace -- --include-ignored` (incl. `win_input::moves_cursor`) | ✅ 71 passed |
-| `scripts/e2e-input.ps1`: click a text box through the controller, type `hi` | ✅ text box contains `hi` |
+| `cargo test --workspace -- --include-ignored` (incl. `win_input::moves_cursor`) | ✅ 84 passed |
+| `scripts/e2e-input.ps1`: click a text box through the controller, type `hi` | ✅ text box contains `hi` (3 of 4 final runs; the failed run lost the foreground before the click) |
 | Same script: Shift held through the controller, controller closed → Shift up on the client side | ✅ released within 1 s (2–144 ms over runs) |
 | Memory, 60 s session with the mouse moving the whole time | ✅ client avg 84.3 / max 84.6 MB (≤ 90); controller avg 67.3 / max 67.3 MB (≤ 80) |
 | Controller without the client's one-time secret is closed (`controller_without_secret_is_refused`); e2e passes `--secret` | ✅ |

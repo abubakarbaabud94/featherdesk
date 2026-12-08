@@ -3,6 +3,7 @@
 
 mod framed;
 mod identity;
+mod pake;
 mod secret;
 mod session;
 mod signal;
@@ -17,6 +18,7 @@ use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
 pub use identity::{BadFingerprint, Fingerprint, Identity};
+pub use pake::{ClientPending, ControllerPake, PakeError, PakeKeys, client_respond};
 pub use secret::{BadSecret, Secret};
 pub use session::Session;
 pub use signal::{SignalLink, SignalListener, connect_signal};

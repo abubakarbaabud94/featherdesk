@@ -16,5 +16,6 @@ ring = "0.17.14"
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "logging"] }
 serde = "1"
 sha2 = "0.11.3"
+spake2 = "0.4.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt", "net", "time", "macros", "sync"] }

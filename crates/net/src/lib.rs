@@ -21,7 +21,9 @@ pub use identity::{BadFingerprint, Fingerprint, Identity};
 pub use pake::{ClientPending, ControllerPake, PakeError, PakeKeys, client_respond};
 pub use secret::{BadSecret, Secret};
 pub use session::Session;
-pub use signal::{SignalLink, SignalListener, connect_signal};
+pub use signal::{SignalIncoming, SignalLink, SignalListener, connect_signal};
+#[doc(hidden)]
+pub use signal::{SilentPeer, connect_silent};
 
 pub const ALPN: &[u8] = b"featherdesk/1";
 /// ALPN of the app ↔ server signal link; a session cannot open on it.

@@ -93,10 +93,48 @@ impl SignalListener {
 
     /// Next app that completed the handshake and Hello. Failed handshakes are
     /// returned as errors; only `Closed("listener closed")` ends the listener.
+    /// One at a time: a server should use `incoming` and finish each apart.
     pub async fn accept(&self) -> Result<SignalLink, NetError> {
+        self.incoming().await?.finish().await
+    }
+
+    /// Next connection attempt, before its handshake. Only
+    /// `Closed("listener closed")` is an error.
+    pub async fn incoming(&self) -> Result<SignalIncoming, NetError> {
         let incoming = self.endpoint.accept().await.ok_or_else(|| NetError::Closed(LISTENER_CLOSED.into()))?;
-        let conn = incoming.await.map_err(session::conn_err)?;
-        SignalLink::accept(self.endpoint.clone(), conn).await
+        Ok(SignalIncoming { endpoint: self.endpoint.clone(), incoming })
+    }
+}
+
+/// How long a new app has for the QUIC handshake and Hello.
+const HANDSHAKE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A connection attempt; `finish` runs its handshake and Hello.
+pub struct SignalIncoming {
+    endpoint: quinn::Endpoint,
+    incoming: quinn::Incoming,
+}
+
+impl SignalIncoming {
+    /// Handshake and Hello, within 5 s.
+    pub async fn finish(self) -> Result<SignalLink, NetError> {
+        let endpoint = self.endpoint;
+        let incoming = self.incoming;
+        let done = async move {
+            let conn = incoming.await.map_err(session::conn_err)?;
+            let pending = conn.clone();
+            match SignalLink::accept(endpoint, conn).await {
+                Ok(link) => Ok(link),
+                Err(e) => {
+                    pending.close(0u32.into(), b"handshake failed");
+                    Err(e)
+                }
+            }
+        };
+        match tokio::time::timeout(HANDSHAKE_WAIT, done).await {
+            Ok(r) => r,
+            Err(_) => Err(NetError::Other("no Hello within 5 s".into())),
+        }
     }
 }
 
@@ -104,4 +142,18 @@ impl SignalListener {
 pub async fn connect_signal(addr: SocketAddr, server: Fingerprint) -> Result<SignalLink, NetError> {
     let (endpoint, conn) = client_connect(addr, server, SIGNAL_ALPN).await?;
     SignalLink::open(endpoint, conn).await
+}
+
+/// A peer that completes the QUIC handshake on the signal ALPN and then says
+/// nothing (not even Hello). For tests of the server's accept loop only.
+#[doc(hidden)]
+pub struct SilentPeer {
+    _endpoint: quinn::Endpoint,
+    _conn: quinn::Connection,
+}
+
+#[doc(hidden)]
+pub async fn connect_silent(addr: SocketAddr, server: Fingerprint) -> Result<SilentPeer, NetError> {
+    let (endpoint, conn) = client_connect(addr, server, SIGNAL_ALPN).await?;
+    Ok(SilentPeer { _endpoint: endpoint, _conn: conn })
 }

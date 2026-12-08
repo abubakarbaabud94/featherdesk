@@ -125,6 +125,15 @@ async fn client_leaving_after_allow_is_silent() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn silent_peer_does_not_block_others() {
+    let s = start();
+    // Completes the QUIC handshake, then never sends Hello.
+    let _silent = featherdesk_net::connect_silent(s.addr, s.fp).await.unwrap();
+    let registered = tokio::time::timeout(Duration::from_secs(3), client(&s)).await;
+    assert!(registered.is_ok(), "a silent peer kept others out");
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn deny_is_denied() {
     let s = start();
     let (cli, id) = client(&s).await;

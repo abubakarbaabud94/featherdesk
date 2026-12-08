@@ -429,9 +429,17 @@ async fn share(
     Ok(end)
 }
 
+/// The connection to the controller ended (it closed, crashed or the network
+/// dropped): the session is over, and this client goes on with a new code.
+fn gone(e: featherdesk_net::NetError) -> End {
+    log::warn!("connection to the controller ended: {e}");
+    End::Done
+}
+
 /// Forwards encoded output to the controller and handles its requests.
-/// Ok when the controller left on purpose, the user pressed Stop, Report or
-/// Ctrl+C, or the elevated copy took over.
+/// Ok when the controller left (on purpose or not), the user pressed Stop,
+/// Report or Ctrl+C, or the elevated copy took over; Err only when capture
+/// failed.
 async fn stream(
     session: &Session,
     rx: &mut mpsc::Receiver<PipelineOut>,
@@ -443,25 +451,33 @@ async fn stream(
     let mut notice = BlockNotice::new(BLOCK_NOTICE_EVERY);
     loop {
         tokio::select! {
-            out = rx.recv() => match out {
-                Some(PipelineOut::Config(s)) => session.send(&Message::VideoConfig { width: s.width, height: s.height }).await?,
-                Some(PipelineOut::Frame(f)) => session.send_frame(&f).await?,
-                None => bail!("capture stopped"),
-            },
-            msg = session.recv() => match msg.context("connection lost")? {
-                Some(Message::RequestKeyframe) => want_key.store(true, Ordering::SeqCst),
-                Some(Message::Input(ev)) => {
+            out = rx.recv() => {
+                let sent = match out {
+                    Some(PipelineOut::Config(s)) => session.send(&Message::VideoConfig { width: s.width, height: s.height }).await,
+                    Some(PipelineOut::Frame(f)) => session.send_frame(&f).await,
+                    None => bail!("capture stopped"),
+                };
+                if let Err(e) = sent {
+                    return Ok(gone(e));
+                }
+            }
+            msg = session.recv() => match msg {
+                Err(e) => return Ok(gone(e)),
+                Ok(Some(Message::RequestKeyframe)) => want_key.store(true, Ordering::SeqCst),
+                Ok(Some(Message::Input(ev))) => {
                     let m = *monitor.lock().unwrap();
                     if let Some(reply) = input::apply(injector, &ev, m, &mut notice, Instant::now()) {
-                        session.send(&reply).await?;
+                        if let Err(e) = session.send(&reply).await {
+                            return Ok(gone(e));
+                        }
                     }
                 }
-                Some(Message::Bye { reason }) => {
+                Ok(Some(Message::Bye { reason })) => {
                     log::info!("controller left: {reason}");
                     return Ok(End::Done);
                 }
-                Some(other) => log::debug!("ignoring {other:?}"),
-                None => {
+                Ok(Some(other)) => log::debug!("ignoring {other:?}"),
+                Ok(None) => {
                     log::info!("controller disconnected");
                     return Ok(End::Done);
                 }
@@ -523,4 +539,52 @@ fn capture_loop(
         next_tick = next_tick.max(now) + FRAME_INTERVAL;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+    use featherdesk_net::{Identity, connect};
+    use featherdesk_proto::VideoFrame;
+
+    /// The controller closes while frames are in flight (it does not read
+    /// them): the session is over, but nothing failed on this side.
+    #[tokio::test(flavor = "current_thread")]
+    async fn controller_leaving_mid_stream_is_a_clean_end() {
+        let id = Identity::generate();
+        let listener = Listener::bind("127.0.0.1:0".parse().unwrap(), &id).unwrap();
+        let addr = listener.local_addr();
+        let fp = id.fingerprint();
+        let controller = tokio::spawn(async move {
+            let s = connect(addr, fp).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let _ = s.send(&Message::Bye { reason: "controller closed".into() }).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            s.close("bye");
+        });
+        let session = listener.accept().await.unwrap();
+
+        let (tx, mut rx) = mpsc::channel::<PipelineOut>(2);
+        let feeder = tokio::spawn(async move {
+            let _ = tx.send(PipelineOut::Config(featherdesk_platform::Size { width: 1920, height: 1080 })).await;
+            for seq in 0.. {
+                let f = VideoFrame { seq, ts_us: seq * 33_000, keyframe: seq == 0, data: vec![7; 200_000] };
+                if tx.send(PipelineOut::Frame(f)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let (want_key, monitor) = (AtomicBool::new(false), Arc::new(Mutex::new(None)));
+        let mut injector = Injector::new();
+        let (_cmd_tx, mut cmds) = mpsc::unbounded_channel();
+        let end = tokio::time::timeout(
+            Duration::from_secs(10),
+            stream(&session, &mut rx, &want_key, &monitor, &mut injector, &mut cmds),
+        )
+        .await
+        .expect("stream did not end");
+        assert!(matches!(end, Ok(End::Done)), "got {:?}", end.map(|_| ()));
+        feeder.abort();
+        let _ = controller.await;
+    }
 }

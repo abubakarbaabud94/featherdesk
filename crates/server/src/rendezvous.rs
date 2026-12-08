@@ -297,24 +297,28 @@ async fn controller_task(link: SignalLink, profile: Profile, reg: Registry, ips:
     }
 }
 
+/// How long an app has, after Hello, to say what it is.
+const FIRST_MESSAGE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Serves apps on `listener` until it closes.
 pub async fn serve_on(listener: SignalListener, gh: Arc<dyn GitHub>, store: Arc<Mutex<Store>>) {
     let reg = Registry::new(store.clone());
     let ips = ClientIps::default();
     loop {
-        let link = match listener.accept().await {
-            Ok(l) => l,
-            Err(NetError::Closed(r)) if r == "listener closed" => return,
-            Err(e) => {
-                log::debug!("refused a connection: {e}");
-                continue;
-            }
+        let incoming = match listener.incoming().await {
+            Ok(i) => i,
+            Err(_) => return, // the listener closed
         };
         let (reg, ips, gh, store) = (reg.clone(), ips.clone(), gh.clone(), store.clone());
+        // Each handshake in its own task: a slow or silent peer holds up no one.
         tokio::spawn(async move {
-            let first = match link.recv().await {
-                Ok(Some(m)) => m,
-                _ => return,
+            let link = match incoming.finish().await {
+                Ok(l) => l,
+                Err(e) => return log::debug!("refused a connection: {e}"),
+            };
+            let first = match tokio::time::timeout(FIRST_MESSAGE_WAIT, link.recv()).await {
+                Ok(Ok(Some(m))) => m,
+                _ => return link.close("no first message"),
             };
             match first {
                 Signal::Register => client_task(link, reg, ips).await,

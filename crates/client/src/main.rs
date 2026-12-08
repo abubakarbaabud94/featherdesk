@@ -78,14 +78,18 @@ fn run() -> Result<()> {
     let elevated = elevate::is_elevated();
     let hwnd = ui::create(&format!("Waiting for the controller on {addr}"), elevated)?;
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<UiCommand>();
+    // Session thread → window: the error to show before closing, if any.
+    let ended: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let net = {
         let ui = SendHwnd(hwnd);
+        let ended = ended.clone();
         std::thread::spawn(move || {
             let result = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .map_err(anyhow::Error::from)
                 .and_then(|rt| rt.block_on(serve(addr, cmd_rx, ui)));
+            *ended.lock().unwrap() = notice::end_notice(&result);
             ui::post(ui, WM_ENDED, 0);
             result
         })
@@ -110,7 +114,12 @@ fn run() -> Result<()> {
                 Err(e) => ui::error_box(hwnd, &format!("{e:#}")),
             }
         }
-        UiEvent::Ended => ui::destroy(hwnd),
+        UiEvent::Ended => {
+            if let Some(text) = ended.lock().unwrap().take() {
+                ui::error_box(hwnd, &text);
+            }
+            ui::destroy(hwnd)
+        }
     });
     net.join().unwrap_or_else(|_| Err(anyhow::anyhow!("session thread panicked")))
 }

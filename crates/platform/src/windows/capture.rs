@@ -36,8 +36,12 @@ pub struct DxgiCapturer {
 
 struct State {
     dup: IDXGIOutputDuplication,
+    /// Desktop size as duplicated (before rotation and scaling).
+    native: Size,
     size: Size,
-    bgra: ID3D11Texture2D,
+    /// Copy of the desktop, only on drivers that refuse the duplicated texture
+    /// as video processor input.
+    bgra: Option<ID3D11Texture2D>,
     ring: Vec<ID3D11Texture2D>,
     next: usize,
     vp: VideoProcessor,
@@ -84,7 +88,6 @@ impl State {
             let native = Size { width: desc.ModeDesc.Width, height: desc.ModeDesc.Height };
             let rotation = Rotation::from_dxgi(desc.Rotation.0);
             let size = encode_size(oriented(native, rotation), MAX_ENCODE_SIZE);
-            let bgra = texture(dev, native, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE)?;
             let ring = (0..RING)
                 .map(|_| texture(dev, size, DXGI_FORMAT_NV12, D3D11_BIND_RENDER_TARGET))
                 .collect::<Result<Vec<_>, _>>()?;
@@ -96,7 +99,7 @@ impl State {
                 DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
             )?;
             vp.set_rotation(rotation);
-            Ok(State { dup, size, bgra, ring, next: 0, vp, holding: false })
+            Ok(State { dup, native, size, bgra: None, ring, next: 0, vp, holding: false })
         }
     }
 }
@@ -135,10 +138,23 @@ impl Capturer for DxgiCapturer {
                 return Ok(CaptureEvent::Timeout);
             }
             let desktop: ID3D11Texture2D = res.ok_or_else(|| PlatformError::Os("no desktop resource".into()))?.cast()?;
-            self.dev.context.CopyResource(&st.bgra, &desktop);
             let out = st.ring[st.next].clone();
             st.next = (st.next + 1) % RING;
-            st.vp.blt(&st.bgra, &out, None)?;
+            // Convert straight from the duplicated texture: no full-size copy to
+            // keep in memory. Drivers that refuse it as video input get a copy.
+            if st.bgra.is_none() && st.vp.blt(&desktop, &out, None).is_err() {
+                log::info!("desktop texture is not a video input here; converting through a copy");
+                st.bgra = Some(texture(
+                    &self.dev,
+                    st.native,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+                )?);
+            }
+            if let Some(bgra) = &st.bgra {
+                self.dev.context.CopyResource(bgra, &desktop);
+                st.vp.blt(bgra, &out, None)?;
+            }
             let _ = st.dup.ReleaseFrame();
             st.holding = false;
             Ok(CaptureEvent::Frame(GpuFrame { texture: out, size: st.size }))

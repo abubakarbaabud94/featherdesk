@@ -1,5 +1,6 @@
 #![cfg(windows)]
 //! Needs an interactive desktop session (run from a normal logged-in user).
+//! One test only: a process can duplicate an output once at a time.
 
 use featherdesk_platform::windows::{D3DDevice, DxgiCapturer, set_dpi_aware};
 use featherdesk_platform::{CaptureEvent, Capturer, MAX_ENCODE_SIZE, Size, encode_size};
@@ -18,6 +19,9 @@ fn captures_primary() {
     for _ in 0..20 {
         if let CaptureEvent::Frame(f) = cap.next(500).unwrap() {
             assert_eq!(f.size, expected);
+            // The frame must hold the desktop, not an empty (black, luma 16) texture.
+            let luma = featherdesk_platform::windows::read_nv12_luma_mean(&device, &f).unwrap();
+            assert!(luma > 20.0, "captured frame is black (luma {luma})");
             return;
         }
     }

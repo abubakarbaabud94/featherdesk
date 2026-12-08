@@ -51,3 +51,31 @@ fn portrait_monitor_is_upright() {
     assert_eq!(oriented(s(1920, 1080), Rotation::Cw180), s(1920, 1080));
     assert_eq!(oriented(s(1920, 1080), Rotation::None), s(1920, 1080));
 }
+
+fn r(left: i32, top: i32, right: i32, bottom: i32) -> featherdesk_platform::Rect {
+    featherdesk_platform::Rect { left, top, right, bottom }
+}
+
+#[test]
+fn maps_monitor_corners() {
+    use featherdesk_platform::to_virtual_desk;
+    let m = r(0, 0, 1920, 1080);
+    assert_eq!(to_virtual_desk(0, 0, m, m), (0, 0));
+    assert_eq!(to_virtual_desk(65535, 65535, m, m), (65535, 65535));
+}
+
+#[test]
+fn maps_to_monitor_left_of_primary() {
+    use featherdesk_platform::to_virtual_desk;
+    let m = r(-1280, 0, 0, 1024);
+    let desk = r(-1280, 0, 1920, 1080);
+    assert_eq!(to_virtual_desk(0, 0, m, desk), (0, 0));
+    assert_eq!(to_virtual_desk(65535, 0, m, desk).0, (1279 * 65535) / 3199);
+}
+
+#[test]
+fn maps_second_monitor_centre() {
+    use featherdesk_platform::to_virtual_desk;
+    let (x, _) = to_virtual_desk(32768, 32768, r(1920, 0, 3840, 1080), r(0, 0, 3840, 1080));
+    assert!((x - 49151).abs() <= 20, "x = {x}");
+}

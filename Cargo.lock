@@ -299,6 +299,7 @@ dependencies = [
 name = "featherdesk-platform"
 version = "0.1.0"
 dependencies = [
+ "featherdesk-proto",
  "log",
  "thiserror",
  "windows",

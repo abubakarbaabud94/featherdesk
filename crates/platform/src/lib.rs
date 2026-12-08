@@ -2,10 +2,12 @@
 //! Windows implementations. Ports to other systems add a sibling module.
 
 mod geometry;
+mod pressed;
 #[cfg(windows)]
 pub mod windows;
 
-pub use geometry::{MAX_ENCODE_SIZE, Rotation, Size, encode_size, oriented};
+pub use geometry::{MAX_ENCODE_SIZE, Rect, Rotation, Size, encode_size, oriented, to_virtual_desk};
+pub use pressed::Pressed;
 
 #[derive(thiserror::Error, Debug)]
 pub enum PlatformError {

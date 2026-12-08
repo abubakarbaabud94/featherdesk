@@ -50,3 +50,27 @@ pub fn oriented(native: Size, rotation: Rotation) -> Size {
         Rotation::None | Rotation::Cw180 => native,
     }
 }
+
+/// A rectangle in virtual-desktop pixels; `right`/`bottom` are exclusive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+/// Maps a point given as 0..=65535 across `monitor` to `SendInput` absolute
+/// coordinates: 0..=65535 across `desk`, the whole virtual screen.
+pub fn to_virtual_desk(x: u16, y: u16, monitor: Rect, desk: Rect) -> (i32, i32) {
+    fn axis(v: u16, lo: i32, hi: i32, desk_lo: i32, desk_hi: i32) -> i32 {
+        let span = (hi - lo - 1).max(0) as i64;
+        let px = lo as i64 + v as i64 * span / 65535;
+        let desk_span = (desk_hi - desk_lo - 1).max(1) as i64;
+        ((px - desk_lo as i64) * 65535 / desk_span).clamp(0, 65535) as i32
+    }
+    (
+        axis(x, monitor.left, monitor.right, desk.left, desk.right),
+        axis(y, monitor.top, monitor.bottom, desk.top, desk.bottom),
+    )
+}

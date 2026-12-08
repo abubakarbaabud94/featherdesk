@@ -1,24 +1,33 @@
-//! featherdesk: shows a client's screen.
+//! featherdesk: shows and controls a client's screen.
 //!
-//! Plan 1 (loopback): `featherdesk --connect <ip:port> --fingerprint <64 hex>`.
+//! `featherdesk --server <host:port> --server-fingerprint <64 hex> [--code "<code>"]`
+//! signs in with GitHub through the server, asks the client by its session
+//! code, and once they click Allow shows their screen. `--logout` forgets
+//! the stored login.
 
+mod connect;
 mod gate;
 mod hook;
 mod input;
+mod login;
+mod start_ui;
 mod window;
 
-use std::net::SocketAddr;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use featherdesk_net::{Fingerprint, Secret, Session, connect};
+use connect::Outcome;
+use featherdesk_net::{Fingerprint, Session};
 use featherdesk_platform::windows::{D3DDevice, GpuFrame, MfDecoder, Renderer, set_dpi_aware};
 use featherdesk_platform::{Decoder, Size};
-use featherdesk_proto::{InputEvent, Message, MouseButton, VideoFrame};
+use featherdesk_proto::{GoneReason, InputEvent, Message, MouseButton, SessionCode, VideoFrame};
 use gate::{FrameGate, GateDecision};
-use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use login::TokenFile;
+use start_ui::{StartEvent, StartHandle, StartUpdate};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use window::{Event, SendHwnd, TIMER_TITLE, WM_BLOCKED, WM_ENDED, WM_FRAMES};
 
 /// How often to ask again for a keyframe while waiting for one.
@@ -28,11 +37,23 @@ const BLOCKED_NOTE: u32 = 3000;
 /// End reason meaning the client is relaunching as administrator.
 const RESTARTING: &str = "<restarting as administrator>";
 
-/// UI thread → network thread.
+/// UI thread → network thread, during a session.
 enum Command {
     RequestKeyframe,
     Input(InputEvent),
     Close,
+}
+
+/// Start window → network thread.
+enum StartCmd {
+    Connect(SessionCode),
+    Logout,
+}
+
+struct Args {
+    server: SocketAddr,
+    fingerprint: Fingerprint,
+    code: Option<SessionCode>,
 }
 
 fn main() {
@@ -43,25 +64,38 @@ fn main() {
     }
 }
 
-fn parse_args() -> Result<(SocketAddr, Fingerprint, Secret)> {
-    let (mut addr, mut fp, mut secret) = (None, None, None);
+const USAGE: &str = "usage: featherdesk --server <host:port> --server-fingerprint <64 hex> [--code \"<code>\"]\n       featherdesk --logout";
+
+/// `None` for `--logout` (done here).
+fn parse_args() -> Result<Option<Args>> {
+    let (mut server, mut fp, mut code) = (None, None, None);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
-            "--connect" => addr = Some(args.next().context("--connect needs <ip:port>")?),
-            "--fingerprint" => fp = Some(args.next().context("--fingerprint needs 64 hex characters")?),
-            "--secret" => secret = Some(args.next().context("--secret needs 32 hex characters")?),
+            "--server" => server = Some(args.next().context("--server needs <host:port>")?),
+            "--server-fingerprint" => fp = Some(args.next().context("--server-fingerprint needs 64 hex characters")?),
+            "--code" => code = Some(args.next().context("--code needs the session code")?),
+            "--logout" => {
+                TokenFile::default_location()?.delete();
+                println!("logged out");
+                return Ok(None);
+            }
             "-h" | "--help" => {
-                println!("usage: featherdesk --connect <ip:port> --fingerprint <64 hex> --secret <32 hex>");
+                println!("{USAGE}");
                 std::process::exit(0);
             }
-            other => bail!("unknown argument: {other}"),
+            other => bail!("unknown argument: {other}\n{USAGE}"),
         }
     }
-    let addr = addr.context("missing --connect <ip:port>")?;
-    let fp = fp.context("missing --fingerprint <64 hex>")?;
-    let secret = secret.context("missing --secret <32 hex> (the client prints it)")?;
-    Ok((addr.parse().with_context(|| format!("bad address: {addr}"))?, fp.parse()?, secret.parse()?))
+    let server = server.with_context(|| format!("--server is required\n{USAGE}"))?;
+    let fp = fp.with_context(|| format!("--server-fingerprint is required\n{USAGE}"))?;
+    let server = server
+        .to_socket_addrs()
+        .with_context(|| format!("bad server address: {server}"))?
+        .next()
+        .with_context(|| format!("no address for {server}"))?;
+    let code = code.map(|c| c.parse::<SessionCode>().with_context(|| format!("bad code: {c}"))).transpose()?;
+    Ok(Some(Args { server, fingerprint: fp.parse().context("bad --server-fingerprint")?, code }))
 }
 
 fn client(hwnd: windows::Win32::Foundation::HWND) -> Size {
@@ -69,10 +103,94 @@ fn client(hwnd: windows::Win32::Foundation::HWND) -> Size {
     Size { width, height }
 }
 
+/// "123 456 789" out of a code, for titles (the secret part stays off screen).
+fn id_text(code: &SessionCode) -> String {
+    let s = code.to_string();
+    s.split(" · ").next().unwrap_or(&s).to_string()
+}
+
 fn run() -> Result<()> {
-    let (addr, fingerprint, secret) = parse_args()?;
+    let Some(args) = parse_args()? else { return Ok(()) };
     set_dpi_aware();
-    let title = format!("featherdesk — {addr}");
+    let start = start_ui::create()?;
+    let first_code = args.code;
+
+    // Network thread → viewer: frames (at most 2 waiting) and the end reason.
+    let (frame_tx, frame_rx) = sync_channel::<VideoFrame>(2);
+    let ended: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let (cmd_tx, cmd_rx) = unbounded_channel::<Command>();
+    let (start_tx, start_rx) = unbounded_channel::<StartCmd>();
+    let (viewer_tx, viewer_rx) = tokio::sync::oneshot::channel::<SendHwnd>();
+    let net = {
+        let ended = ended.clone();
+        let cmd_tx = cmd_tx.clone();
+        let start = StartHandle(SendHwnd(start));
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
+            rt.block_on(async move {
+                let session = match start_phase(&args, start, start_rx).await {
+                    Ok(Some(s)) => s,
+                    Ok(None) => return,
+                    Err(e) => return start.failed(format!("{e:#}")),
+                };
+                start.ready();
+                let Ok(hwnd) = viewer_rx.await else { return };
+                let reason = network(session, frame_tx, cmd_tx, cmd_rx, hwnd).await;
+                *ended.lock().unwrap() = reason;
+                window::post(hwnd, WM_ENDED);
+            });
+        })
+    };
+
+    // The start window, until connected (or closed).
+    let connected = Arc::new(Mutex::new(None::<String>));
+    let failed = Arc::new(Mutex::new(None::<String>));
+    {
+        let (connected, failed) = (connected.clone(), failed.clone());
+        let mut asked: Option<SessionCode> = first_code;
+        start_ui::run(move |ev| match ev {
+            StartEvent::Connect(text) => match text.trim().parse::<SessionCode>() {
+                Ok(code) => {
+                    asked = Some(code);
+                    start_ui::status("Asking them…", true);
+                    let _ = start_tx.send(StartCmd::Connect(code));
+                }
+                Err(_) => start_ui::status("That is not a session code. It looks like 123 456 789 · K7QX.", false),
+            },
+            StartEvent::Logout => {
+                start_ui::status("Logging out…", true);
+                let _ = start_tx.send(StartCmd::Logout);
+            }
+            StartEvent::Open => start_ui::open_verification_page(),
+            StartEvent::Update(StartUpdate::Failed(text)) => {
+                *failed.lock().unwrap() = Some(text.clone());
+                start_ui::apply(StartUpdate::Failed(text));
+            }
+            StartEvent::Update(u) => start_ui::apply(u),
+            StartEvent::Ready => {
+                *connected.lock().unwrap() = Some(asked.as_ref().map(id_text).unwrap_or_default());
+                window::destroy(start);
+            }
+            StartEvent::Failed => {
+                if let Some(text) = failed.lock().unwrap().as_deref() {
+                    window::error_box(start, text);
+                }
+                window::destroy(start);
+            }
+            StartEvent::Close => window::destroy(start),
+        });
+    }
+    let Some(peer) = connected.lock().unwrap().take() else {
+        // Closed or failed: the network thread sees its channel close and ends.
+        drop(viewer_tx);
+        let _ = net.join();
+        if failed.lock().unwrap().is_some() {
+            std::process::exit(1);
+        }
+        return Ok(());
+    };
+
+    let title = format!("featherdesk — {peer}");
     let hwnd = window::create(&title, 1280, 720)?;
     let hook = hook::install(hwnd)?;
     let (w, h) = window::client_size(hwnd);
@@ -80,22 +198,7 @@ fn run() -> Result<()> {
     let device = D3DDevice::new()?;
     let mut decoder = MfDecoder::new(&device)?;
     let mut renderer = Renderer::new(&device, hwnd, w, h)?;
-
-    // Network thread → UI thread: frames (at most 2 waiting) and the end reason.
-    let (frame_tx, frame_rx) = sync_channel::<VideoFrame>(2);
-    let ended: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let (cmd_tx, cmd_rx) = unbounded_channel::<Command>();
-    let net = {
-        let ended = ended.clone();
-        let cmd_tx = cmd_tx.clone();
-        let hwnd = SendHwnd(hwnd);
-        std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
-            let reason = rt.block_on(network(addr, fingerprint, secret, frame_tx, cmd_tx, cmd_rx, hwnd));
-            *ended.lock().unwrap() = reason;
-            window::post(hwnd, WM_ENDED);
-        })
-    };
+    let _ = viewer_tx.send(SendHwnd(hwnd));
 
     let mut ui = Ui { frame_rx, gate: FrameGate::new(), last_request: None, last_frame: None, cmd_tx };
     let exit_code = Arc::new(Mutex::new(0));
@@ -135,10 +238,9 @@ fn run() -> Result<()> {
         }
         Event::Ended => {
             match ended.lock().unwrap().take() {
-                Some(r) if r == RESTARTING => window::info_box(
-                    hwnd,
-                    "The other side is restarting as administrator. Connect again with its new fingerprint.",
-                ),
+                Some(r) if r == RESTARTING => {
+                    window::info_box(hwnd, "They restarted as administrator — ask for the new code.")
+                }
                 Some(reason) => {
                     window::error_box(hwnd, &format!("Connection lost: {reason}"));
                     *exit_code2.lock().unwrap() = 1;
@@ -157,6 +259,64 @@ fn run() -> Result<()> {
         std::process::exit(code);
     }
     Ok(())
+}
+
+/// What the start window says about an outcome other than Allowed.
+fn outcome_text(o: &Outcome) -> &'static str {
+    match o {
+        Outcome::Allowed { .. } => "They said yes.",
+        Outcome::Denied => "They said no.",
+        Outcome::WrongCode | Outcome::Gone(GoneReason::WrongCode) => "Wrong code — check it with them.",
+        Outcome::NoSuchCode => "No such code.",
+        Outcome::Busy => "Someone else is already connecting.",
+        Outcome::Gone(GoneReason::Closed) => "They closed featherdesk.",
+    }
+}
+
+/// Signs in, then asks for codes until one is allowed and connected.
+/// `None` when the start window closed first.
+async fn start_phase(args: &Args, start: StartHandle, mut cmds: UnboundedReceiver<StartCmd>) -> Result<Option<Session>> {
+    let tokens = TokenFile::default_location()?;
+    let mut first = args.code;
+    'login: loop {
+        start.status("Signing in…", true);
+        let (link, profile) = login::ensure(args.server, args.fingerprint, &tokens, &start).await?;
+        log::info!("signed in as @{}", profile.login);
+        start.update(StartUpdate::SignedIn(profile.login.clone()));
+        loop {
+            let code = match first.take() {
+                Some(c) => c,
+                None => match cmds.recv().await {
+                    None => return Ok(None),
+                    Some(StartCmd::Logout) => {
+                        tokens.delete();
+                        link.shutdown("logged out").await;
+                        continue 'login;
+                    }
+                    Some(StartCmd::Connect(c)) => c,
+                },
+            };
+            start.status("Waiting for them to click Allow…", true);
+            let asking = connect::run(&link, code);
+            tokio::pin!(asking);
+            let outcome = loop {
+                tokio::select! {
+                    o = &mut asking => break o?,
+                    c = cmds.recv() => if c.is_none() { return Ok(None) },
+                }
+            };
+            match outcome {
+                Outcome::Allowed { addrs, client_fp, auth } => {
+                    start.status("Connecting…", true);
+                    match connect::dial(&addrs, client_fp, &auth).await {
+                        Ok(session) => return Ok(Some(session)),
+                        Err(e) => start.status(&format!("{e:#}"), false),
+                    }
+                }
+                other => start.status(outcome_text(&other), false),
+            }
+        }
+    }
 }
 
 struct Ui {
@@ -245,22 +405,12 @@ impl Ui {
 
 /// Runs the session. Returns None when it ended on purpose, Some(reason) otherwise.
 async fn network(
-    addr: SocketAddr,
-    fingerprint: Fingerprint,
-    secret: Secret,
+    session: Session,
     frames: SyncSender<VideoFrame>,
     cmd_tx: UnboundedSender<Command>,
-    mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<Command>,
+    mut cmd_rx: UnboundedReceiver<Command>,
     hwnd: SendHwnd,
 ) -> Option<String> {
-    let session: Session = match connect(addr, fingerprint).await {
-        Ok(s) => s,
-        Err(e) => return Some(e.to_string()),
-    };
-    if let Err(e) = session.authenticate(&secret).await {
-        return Some(e.to_string());
-    }
-    log::info!("connected to {addr}");
     loop {
         tokio::select! {
             f = session.recv_frame() => match f {

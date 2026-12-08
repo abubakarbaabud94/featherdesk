@@ -109,6 +109,22 @@ async fn full_exchange_allows() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn client_leaving_after_allow_is_silent() {
+    let s = start();
+    let (cli, id) = client(&s).await;
+    let ctl = controller(&s).await;
+    let (req, _) = start_pake(&ctl, &cli, id, SECRET).await;
+    let _confirm = recv(&cli).await;
+    cli.send(&Signal::Answer { req, allow: true, addrs: vec![] }).await.unwrap();
+    assert!(matches!(recv(&ctl).await, Signal::Allowed { .. }));
+    // They are in the direct session now; its end is theirs to see.
+    cli.close("bye");
+    drop(cli);
+    let late = tokio::time::timeout(Duration::from_millis(500), ctl.recv()).await;
+    assert!(late.is_err(), "controller got {late:?}");
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn deny_is_denied() {
     let s = start();
     let (cli, id) = client(&s).await;

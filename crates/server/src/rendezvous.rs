@@ -99,7 +99,10 @@ impl Registry {
     fn forget_client(&self, inner: &mut Inner, id: u32) {
         if let Some(c) = inner.clients.remove(&id) {
             if let Some(req) = c.busy {
-                Registry::drop_request(inner, req, Some(Signal::Gone { reason: GoneReason::Closed }));
+                // After Allow the two are in their direct session: nothing to tell.
+                let pending = inner.requests.get(&req).is_some_and(|r| r.state == ReqState::Pending);
+                let tell = pending.then_some(Signal::Gone { reason: GoneReason::Closed });
+                Registry::drop_request(inner, req, tell);
             }
         }
     }

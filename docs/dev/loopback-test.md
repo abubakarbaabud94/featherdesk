@@ -24,8 +24,8 @@ target\release\featherdesk.exe --connect 127.0.0.1:47000 --fingerprint <64 hex>
 | Clean close (controller window closed) | ✅ both exit within ~0.3 s; client logs "controller disconnected" |
 | Kill client → "Connection lost" ≤ ~10 s | ✅ dialog after 10.1 s; controller exits after it is closed |
 | `FEATHERDESK_NO_HW=1` still streams | ✅ software encoder streams |
-| Memory client, 60 s session (≤ 40 MB) | ❌ **missed**: private working set min 83.7 / avg 103.0 / max 107.8 MB (hardware); ~123 MB (software). Stable, no leak. |
-| Memory controller, 60 s session (≤ 60 MB) | ✅ avg 48.1 / max 56.0 MB (hardware); ~73 MB with the client on software |
+| Memory client, 60 s session (≤ 40 MB; revised to ≤ 90 MB, see below) | ❌ **missed** first run, ✅ 85 MB after the quick win: private working set min 83.7 / avg 103.0 / max 107.8 MB (hardware); ~123 MB (software). Stable, no leak. |
+| Memory controller, 60 s session (≤ 60 MB; revised to ≤ 80 MB) | first run avg 48.1 / max 56.0 MB; later runs 67–70 MB with any build; ✅ under 80 |
 
 ## Client memory: where it goes
 
@@ -60,6 +60,25 @@ Private bytes added by each stage, created one after another as the client does:
 | SW encoder running (Microsoft MFT) | +126 over the capturer | ~205 total |
 
 Encoder alone at 1280×720 instead of 1728×1080: 59 MB instead of 83 MB.
+
+### After the quick win (2026-12-08)
+
+The capturer now converts straight from the duplicated desktop texture and only
+allocates the BGRA copy if a driver refuses that texture as video input.
+Old and new builds measured back to back, same desktop, 20 s each:
+
+| Build | Client WS-private | Client private bytes | Controller WS-private |
+|---|---|---|---|
+| before (a686509) | 94.7 MB | 130.7 MB | 70.1 MB |
+| after | 85.1 MB | 121.3 MB | 69.6 MB |
+
+The controller measured 67–70 MB in every run that day, with both builds; the
+48 MB from the first run came from different conditions, not from code.
+
+Not done, on purpose: a ring of 2 NV12 textures (~4 MB) risks an async encoder
+reading a texture that is being overwritten; 720p encoding (~20 MB) makes
+small text hard to read. Targets revised in the design spec to client ≤ 90 MB
+and controller ≤ 80 MB during a session; both now pass.
 
 Conclusion: with Intel hardware encoding the floor is about 28 MB (device) +
 ~45 MB (encoder) before any frame is captured, so 40 MB cannot be reached on

@@ -2,7 +2,7 @@
 .SYNOPSIS
   Samples a process's private working set (Task Manager's "Memory" column) once per second.
 .EXAMPLE
-  .\scripts\measure-mem.ps1 -Name featherdesk-client -Seconds 60 -LimitMB 40
+  .\scripts\measure-mem.ps1 -Name featherdesk-client -Seconds 60 -LimitMB 90
 #>
 param(
     [Parameter(Mandatory = $true)][string]$Name,

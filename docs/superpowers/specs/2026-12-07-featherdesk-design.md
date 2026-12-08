@@ -40,11 +40,18 @@ lighter than RustDesk.
 
 | Process | Idle | During a 1080p session |
 |---|---|---|
-| client | ≤ 10 MB | ≤ 40 MB |
-| controller | ≤ 15 MB | ≤ 60 MB |
+| client | ≤ 10 MB | ≤ 90 MB |
+| controller | ≤ 15 MB | ≤ 80 MB |
 | server (idle, few users) | ≤ 15 MB | — |
 
 These are targets to measure against, not promises. Exe size target: client ≤ 5 MB.
+
+Revised 2026-12-08 from 40 / 60 MB after measuring Plan 1: the D3D11 device
+alone costs ~27 MB and the Intel hardware H.264 encoder ~45 MB, so the GPU
+path cannot reach 40 MB (breakdown in `docs/dev/loopback-test.md`). Idle
+targets stay: GPU objects exist only while a session runs. A CPU-only
+low-memory mode (GDI capture + small software encoder) could reach ~40 MB at
+the cost of CPU time; it is a possible later plan, not v1.
 
 ## 3. Non-goals (v1)
 

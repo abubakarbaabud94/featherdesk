@@ -109,7 +109,7 @@ fn all_signals() -> Vec<Signal> {
         Signal::Cancelled { req: 7 },
         Signal::Resume { token: [4; 32] },
         Signal::StartLogin,
-        Signal::Connect { id: 123_456_789, pake: vec![7; 33] },
+        Signal::Connect { id: 123_456_789, pake: vec![7; 33], addrs: addrs.clone() },
         Signal::ControllerConfirm { confirm: [5; 32] },
         Signal::Cancel,
         Signal::LoginCode { user_code: "ABCD-1234".into(), verification_uri: "https://github.com/login/device".into(), expires_in_s: 900 },
@@ -119,11 +119,18 @@ fn all_signals() -> Vec<Signal> {
         Signal::NoSuchCode,
         Signal::Busy,
         Signal::ClientPake { pake: vec![6; 33], confirm: [7; 32], fingerprint: [8; 32] },
-        Signal::Allowed { addrs },
+        Signal::Allowed { addrs: addrs.clone(), relay: Some(RelayTicket { port: 47101, token: [9; 16] }) },
+        Signal::Allowed { addrs: addrs.clone(), relay: None },
+        Signal::Punch { req: 7, addrs, relay: Some(RelayTicket { port: 47101, token: [10; 16] }) },
         Signal::Denied,
         Signal::Gone { reason: GoneReason::Closed },
         Signal::Gone { reason: GoneReason::WrongCode },
     ]
+}
+
+#[test]
+fn signal_version_is_2() {
+    assert_eq!(SIGNAL_VERSION, 2);
 }
 
 #[test]

@@ -145,7 +145,7 @@ impl Registry {
                 let r = inner.requests.get_mut(&req).expect("checked above");
                 r.state = ReqState::Allowed;
                 log::info!("controller @{} → {id}: allowed", r.login);
-                let _ = r.controller.send(Signal::Allowed { addrs });
+                let _ = r.controller.send(Signal::Allowed { addrs, relay: None });
             }
             Signal::Answer { allow: false, .. } => {
                 log::info!("controller @{} → {id}: denied", inner.requests[&req].login);
@@ -271,7 +271,7 @@ async fn controller_task(link: SignalLink, profile: Profile, reg: Registry, ips:
     let mut req: Option<u64> = None;
     loop {
         match next(&link, &mut rx).await {
-            Ok(Some(Signal::Connect { id, pake })) => {
+            Ok(Some(Signal::Connect { id, pake, .. })) => {
                 if let Some(old) = req.take() {
                     reg.controller_left(old);
                 }

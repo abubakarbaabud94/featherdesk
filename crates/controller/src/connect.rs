@@ -30,6 +30,7 @@ pub async fn run(link: &SignalLink, code: SessionCode) -> Result<Outcome> {
     link.send(&Signal::Connect {
         id: code.id,
         pake: msg,
+        addrs: vec![],
     })
     .await?;
     let mut pake = Some(pake);
@@ -62,7 +63,7 @@ pub async fn run(link: &SignalLink, code: SessionCode) -> Result<Outcome> {
                     }
                 }
             }
-            Signal::Allowed { addrs } => {
+            Signal::Allowed { addrs, .. } => {
                 let Some((client_fp, auth)) = proven else {
                     bail!("allowed before the code was checked")
                 };

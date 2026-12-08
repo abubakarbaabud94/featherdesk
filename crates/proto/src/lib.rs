@@ -8,9 +8,11 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 mod code;
+mod relay;
 mod signal;
 
 pub use code::*;
+pub use relay::*;
 pub use signal::*;
 
 pub const PROTOCOL_VERSION: u16 = 3;

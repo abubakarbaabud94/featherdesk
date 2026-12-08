@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 
 use serde::{Deserialize, Serialize};
 
-pub const SIGNAL_VERSION: u16 = 1;
+pub const SIGNAL_VERSION: u16 = 2;
 
 /// Who is asking to connect, as the server verified it with GitHub.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -16,6 +16,14 @@ pub struct Profile {
     pub account_age_days: u32,
     /// Small PNG (about 64×64); empty when unavailable.
     pub avatar_png: Vec<u8>,
+}
+
+/// Lets one side of a session use the server's UDP relay: the relay listens on
+/// the server's IP (the one the app already uses) at `port`.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelayTicket {
+    pub port: u16,
+    pub token: [u8; 16],
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,11 +55,15 @@ pub enum Signal {
     Request { req: u64, pake: Vec<u8>, controller: Profile },
     PakeConfirm { req: u64, confirm: [u8; 32] },
     Cancelled { req: u64 },
+    /// After Allow: the controller's candidates to punch towards, and this
+    /// client's relay ticket.
+    Punch { req: u64, addrs: Vec<SocketAddr>, relay: Option<RelayTicket> },
 
     // Controller → server.
     Resume { token: [u8; 32] },
     StartLogin,
-    Connect { id: u32, pake: Vec<u8> },
+    /// `addrs`: the controller's local candidates.
+    Connect { id: u32, pake: Vec<u8>, addrs: Vec<SocketAddr> },
     ControllerConfirm { confirm: [u8; 32] },
     Cancel,
 
@@ -63,7 +75,7 @@ pub enum Signal {
     NoSuchCode,
     Busy,
     ClientPake { pake: Vec<u8>, confirm: [u8; 32], fingerprint: [u8; 32] },
-    Allowed { addrs: Vec<SocketAddr> },
+    Allowed { addrs: Vec<SocketAddr>, relay: Option<RelayTicket> },
     Denied,
     Gone { reason: GoneReason },
 }

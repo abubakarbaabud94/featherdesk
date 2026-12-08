@@ -51,7 +51,7 @@ const SECRET: [u8; 4] = *b"K7QX";
 /// controller's PAKE state and the client's view of the request.
 async fn start_pake(ctl: &SignalLink, cli: &SignalLink, id: u32, ctl_secret: [u8; 4]) -> (u64, Signal) {
     let (pake, msg) = ControllerPake::start(&SessionCode { id, secret: ctl_secret });
-    ctl.send(&Signal::Connect { id, pake: msg }).await.unwrap();
+    ctl.send(&Signal::Connect { id, pake: msg, addrs: vec![] }).await.unwrap();
     let req_signal = recv(cli).await;
     let Signal::Request { req, pake: msg_a, .. } = req_signal.clone() else { panic!("expected Request, got {req_signal:?}") };
     let fp = Fingerprint([5; 32]);
@@ -80,7 +80,7 @@ async fn reregister_gives_new_id() {
     let Signal::Registered { id: id2 } = recv(&c).await else { panic!() };
     assert_ne!(id, id2);
     let ctl = controller(&s).await;
-    ctl.send(&Signal::Connect { id, pake: vec![1] }).await.unwrap();
+    ctl.send(&Signal::Connect { id, pake: vec![1], addrs: vec![] }).await.unwrap();
     assert_eq!(recv(&ctl).await, Signal::NoSuchCode, "the old id is gone");
 }
 
@@ -88,7 +88,7 @@ async fn reregister_gives_new_id() {
 async fn unknown_id_is_no_such_code() {
     let s = start();
     let ctl = controller(&s).await;
-    ctl.send(&Signal::Connect { id: 123_456_789, pake: vec![1] }).await.unwrap();
+    ctl.send(&Signal::Connect { id: 123_456_789, pake: vec![1], addrs: vec![] }).await.unwrap();
     assert_eq!(recv(&ctl).await, Signal::NoSuchCode);
 }
 
@@ -104,7 +104,7 @@ async fn full_exchange_allows() {
     assert!(matches!(recv(&cli).await, Signal::PakeConfirm { req: r, .. } if r == req));
     let addr: SocketAddr = "127.0.0.1:5555".parse().unwrap();
     cli.send(&Signal::Answer { req, allow: true, addrs: vec![addr] }).await.unwrap();
-    let Signal::Allowed { addrs } = recv(&ctl).await else { panic!("expected Allowed") };
+    let Signal::Allowed { addrs, .. } = recv(&ctl).await else { panic!("expected Allowed") };
     assert!(addrs.contains(&addr));
 }
 
@@ -171,10 +171,10 @@ async fn second_controller_gets_busy() {
     let (cli, id) = client(&s).await;
     let ctl = controller(&s).await;
     let (pake, msg) = ControllerPake::start(&SessionCode { id, secret: SECRET });
-    ctl.send(&Signal::Connect { id, pake: msg }).await.unwrap();
+    ctl.send(&Signal::Connect { id, pake: msg, addrs: vec![] }).await.unwrap();
     assert!(matches!(recv(&cli).await, Signal::Request { .. }));
     let ctl2 = controller(&s).await;
-    ctl2.send(&Signal::Connect { id, pake: vec![1] }).await.unwrap();
+    ctl2.send(&Signal::Connect { id, pake: vec![1], addrs: vec![] }).await.unwrap();
     assert_eq!(recv(&ctl2).await, Signal::Busy);
     drop(pake);
 }
@@ -185,7 +185,7 @@ async fn client_gone_while_waiting_tells_controller() {
     let (cli, id) = client(&s).await;
     let ctl = controller(&s).await;
     let (pake, msg) = ControllerPake::start(&SessionCode { id, secret: SECRET });
-    ctl.send(&Signal::Connect { id, pake: msg }).await.unwrap();
+    ctl.send(&Signal::Connect { id, pake: msg, addrs: vec![] }).await.unwrap();
     assert!(matches!(recv(&cli).await, Signal::Request { .. }));
     cli.close("bye");
     drop(cli);

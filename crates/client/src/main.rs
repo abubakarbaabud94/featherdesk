@@ -3,24 +3,33 @@
 //! Plan 1 (loopback): `featherdesk-client [--listen <ip:port>]` prints its
 //! certificate fingerprint and waits for `featherdesk --connect`.
 
+mod input;
+mod notice;
 mod pipeline;
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use featherdesk_net::{Identity, Listener, Session};
-use featherdesk_platform::windows::{D3DDevice, DxgiCapturer, MfEncoder, set_dpi_aware};
-use featherdesk_platform::Capturer;
+use featherdesk_platform::windows::{D3DDevice, DxgiCapturer, Injector, MfEncoder, set_dpi_aware};
+use featherdesk_platform::{Capturer, Rect};
 use featherdesk_proto::Message;
+use notice::BlockNotice;
 use pipeline::{Pipeline, PipelineOut};
 use tokio::sync::mpsc;
 
 const DEFAULT_LISTEN: &str = "127.0.0.1:47000";
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 const BITRATE: u32 = 4_000_000;
+/// At most one "input blocked" notice per this long.
+const BLOCK_NOTICE_EVERY: Duration = Duration::from_secs(1);
+
+/// Where the captured monitor is on the virtual desktop; written by the
+/// capture thread whenever the screen is (re)opened.
+type MonitorRect = Arc<Mutex<Option<Rect>>>;
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -56,6 +65,9 @@ fn run() -> Result<()> {
 async fn serve(addr: SocketAddr) -> Result<()> {
     let id = Identity::generate();
     let listener = Listener::bind(addr, &id)?;
+    if !addr.ip().is_loopback() {
+        println!("warning: anyone who has the fingerprint can view and control this PC");
+    }
     println!("fingerprint: {}", id.fingerprint());
     println!("listening on {}", listener.local_addr());
 
@@ -69,12 +81,16 @@ async fn serve(addr: SocketAddr) -> Result<()> {
     let want_key = Arc::new(AtomicBool::new(false));
     // Capacity 2: a slow link drops frames here instead of queueing them.
     let (tx, mut rx) = mpsc::channel::<PipelineOut>(2);
+    let monitor: MonitorRect = Arc::new(Mutex::new(None));
     let capture = {
-        let (stop, want_key) = (stop.clone(), want_key.clone());
-        std::thread::spawn(move || capture_loop(tx, stop, want_key))
+        let (stop, want_key, monitor) = (stop.clone(), want_key.clone(), monitor.clone());
+        std::thread::spawn(move || capture_loop(tx, stop, want_key, monitor))
     };
 
-    let result = stream(&session, &mut rx, &want_key).await;
+    let mut injector = Injector::new();
+    let result = stream(&session, &mut rx, &want_key, &monitor, &mut injector).await;
+    // Whatever ended the session, nothing the controller held stays down.
+    input::finish(&mut injector);
     stop.store(true, Ordering::SeqCst);
     drop(rx);
     // Tell the controller (and wait until it was told) before this process exits.
@@ -88,7 +104,14 @@ async fn serve(addr: SocketAddr) -> Result<()> {
 
 /// Forwards encoded output to the controller and handles its requests.
 /// Ok when the controller left on purpose or the user pressed Ctrl+C.
-async fn stream(session: &Session, rx: &mut mpsc::Receiver<PipelineOut>, want_key: &AtomicBool) -> Result<()> {
+async fn stream(
+    session: &Session,
+    rx: &mut mpsc::Receiver<PipelineOut>,
+    want_key: &AtomicBool,
+    monitor: &MonitorRect,
+    injector: &mut Injector,
+) -> Result<()> {
+    let mut notice = BlockNotice::new(BLOCK_NOTICE_EVERY);
     loop {
         tokio::select! {
             out = rx.recv() => match out {
@@ -98,6 +121,12 @@ async fn stream(session: &Session, rx: &mut mpsc::Receiver<PipelineOut>, want_ke
             },
             msg = session.recv() => match msg.context("connection lost")? {
                 Some(Message::RequestKeyframe) => want_key.store(true, Ordering::SeqCst),
+                Some(Message::Input(ev)) => {
+                    let m = *monitor.lock().unwrap();
+                    if let Some(reply) = input::apply(injector, &ev, m, &mut notice, Instant::now()) {
+                        session.send(&reply).await?;
+                    }
+                }
                 Some(Message::Bye { reason }) => {
                     log::info!("controller left: {reason}");
                     return Ok(());
@@ -114,7 +143,12 @@ async fn stream(session: &Session, rx: &mut mpsc::Receiver<PipelineOut>, want_ke
 }
 
 /// Runs on its own thread: COM, D3D and Media Foundation objects live here.
-fn capture_loop(tx: mpsc::Sender<PipelineOut>, stop: Arc<AtomicBool>, want_key: Arc<AtomicBool>) -> Result<()> {
+fn capture_loop(
+    tx: mpsc::Sender<PipelineOut>,
+    stop: Arc<AtomicBool>,
+    want_key: Arc<AtomicBool>,
+    monitor: MonitorRect,
+) -> Result<()> {
     let allow_hw = std::env::var_os("FEATHERDESK_NO_HW").is_none();
     let device = D3DDevice::new()?;
     let capturer = DxgiCapturer::new(&device, 0).context("cannot capture the screen")?;
@@ -132,6 +166,8 @@ fn capture_loop(tx: mpsc::Sender<PipelineOut>, stop: Arc<AtomicBool>, want_key: 
         let ts = start.elapsed().as_micros() as u64;
         match pipeline.step(wait, ts)? {
             Some(cfg @ PipelineOut::Config(_)) => {
+                // A new size means the screen was (re)opened: it may have moved.
+                *monitor.lock().unwrap() = pipeline.capturer().desktop_rect();
                 // Never dropped: the controller must know the size.
                 if tx.blocking_send(cfg).is_err() {
                     break;

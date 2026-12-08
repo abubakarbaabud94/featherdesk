@@ -7,6 +7,8 @@ pub const PUNCH: [u8; 8] = [0x00, b'f', b'd', b'p', b'u', b'n', b'c', b'h'];
 /// Starts a relay bind packet; the 16-byte token follows.
 pub const BIND_MAGIC: [u8; 8] = [0x00, b'f', b'd', b'r', b'e', b'l', b'a', b'y'];
 pub const BIND_LEN: usize = 24;
+/// At most this many candidate addresses per side are sent, punched or dialled.
+pub const MAX_CANDIDATES: usize = 4;
 
 /// Tells the relay "this address is the side holding `token`".
 pub fn bind_packet(token: &[u8; 16]) -> [u8; BIND_LEN] {

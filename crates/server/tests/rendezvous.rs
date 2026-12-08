@@ -310,3 +310,47 @@ fn summary_names_path_and_bytes() {
         "session @a \u{2192} 123456789: 75 s, relay, 2.4 MB"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn answer_before_confirm_reveals_nothing() {
+    let (s, relay) = start_relay().await;
+    let (cli, id) = client(&s).await;
+    let ctl = controller(&s).await;
+    let (_pake, msg) = ControllerPake::start(&SessionCode { id, secret: SECRET });
+    ctl.send(&Signal::Connect { id, pake: msg, addrs: vec!["10.1.2.3:4000".parse().unwrap()] }).await.unwrap();
+    let Signal::Request { req, .. } = recv(&cli).await else { panic!("expected Request") };
+    // A rogue client says yes before anyone proved the code.
+    cli.send(&Signal::Answer { req, allow: true, addrs: vec![] }).await.unwrap();
+    let got = tokio::time::timeout(Duration::from_millis(500), cli.recv()).await;
+    assert!(got.is_err(), "client got {got:?}");
+    let got = tokio::time::timeout(Duration::from_millis(200), ctl.recv()).await;
+    assert!(got.is_err(), "controller got {got:?}");
+    assert_eq!(relay.usage(1), None, "nothing allocated");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn second_answer_allocates_nothing() {
+    let (s, relay) = start_relay().await;
+    let (cli, _ctl, req) = confirmed(&s, vec![]).await;
+    cli.send(&Signal::Answer { req, allow: true, addrs: vec![] }).await.unwrap();
+    assert!(matches!(recv(&cli).await, Signal::Punch { .. }));
+    cli.send(&Signal::Answer { req, allow: true, addrs: vec![] }).await.unwrap();
+    let got = tokio::time::timeout(Duration::from_millis(500), cli.recv()).await;
+    assert!(got.is_err(), "client got {got:?}");
+    assert!(relay.usage(1).is_some());
+    assert_eq!(relay.usage(2), None, "one allocation per request");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn candidate_lists_are_capped() {
+    let s = start();
+    let many: Vec<SocketAddr> = (1..=100u16).map(|p| SocketAddr::from(([10, 0, 0, 1], p))).collect();
+    let (cli, ctl, req) = confirmed(&s, many.clone()).await;
+    cli.send(&Signal::Answer { req, allow: true, addrs: many }).await.unwrap();
+    let Signal::Allowed { addrs: to_ctl, .. } = recv(&ctl).await else { panic!("expected Allowed") };
+    let Signal::Punch { addrs: to_cli, .. } = recv(&cli).await else { panic!("expected Punch") };
+    for (addrs, seen) in [(to_ctl, cli.local_port()), (to_cli, ctl.local_port())] {
+        assert!(addrs.len() <= featherdesk_proto::MAX_CANDIDATES, "{} candidates", addrs.len());
+        assert!(addrs.contains(&SocketAddr::from(([127, 0, 0, 1], seen))), "the observed address is kept: {addrs:?}");
+    }
+}

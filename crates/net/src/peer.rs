@@ -39,6 +39,13 @@ impl Peer {
         Ok(())
     }
 
+    /// Accept no more sessions (incoming connections are refused). Call it
+    /// when the wait for a controller ends: between sessions nobody reads
+    /// the queue of incoming connections.
+    pub fn stop_sessions(&self) {
+        self.endpoint.set_server_config(None);
+    }
+
     /// The signal link to the server whose certificate has fingerprint `fp`.
     pub async fn signal(&self, server: SocketAddr, fp: Fingerprint) -> Result<SignalLink, NetError> {
         let conn = client_connect(&self.endpoint, server, fp, SIGNAL_ALPN).await?;

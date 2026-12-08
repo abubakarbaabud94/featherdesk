@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use featherdesk_net::{NetError, SignalLink, SignalListener};
-use featherdesk_proto::{GoneReason, Profile, RelayTicket, Signal, is_valid_id};
+use featherdesk_proto::{GoneReason, MAX_CANDIDATES, Profile, RelayTicket, Signal, is_valid_id};
 use ring::rand::{SecureRandom, SystemRandom};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -27,8 +27,10 @@ struct ClientEntry {
 
 #[derive(PartialEq)]
 enum ReqState {
-    /// PAKE or Allow pending.
+    /// PAKE pending: the controller has not proved the code yet.
     Pending,
+    /// The controller's PAKE confirmation went to the client: Allow pending.
+    Confirmed,
     /// Allowed: a session may be running until `SessionOver`.
     Allowed,
 }
@@ -62,17 +64,21 @@ pub struct Registry {
     relay: Option<Relay>,
 }
 
-/// Candidates worth sending: IPv4 only (Plan 4), no duplicates, plus `seen`.
-fn candidates(mut addrs: Vec<SocketAddr>, seen: SocketAddr) -> Vec<SocketAddr> {
-    addrs.retain(SocketAddr::is_ipv4);
-    if seen.is_ipv4() {
-        addrs.push(seen);
-    }
-    let mut out: Vec<SocketAddr> = Vec::with_capacity(addrs.len());
-    for a in addrs {
-        if !out.contains(&a) {
+/// Candidates worth sending: IPv4 only (Plan 4), no duplicates, at most
+/// `MAX_CANDIDATES`, always including `seen` (the address the server saw).
+fn candidates(addrs: Vec<SocketAddr>, seen: SocketAddr) -> Vec<SocketAddr> {
+    let mut out: Vec<SocketAddr> = Vec::with_capacity(MAX_CANDIDATES);
+    let room = if seen.is_ipv4() { MAX_CANDIDATES - 1 } else { MAX_CANDIDATES };
+    for a in addrs.into_iter().filter(SocketAddr::is_ipv4) {
+        if out.len() == room {
+            break;
+        }
+        if a != seen && !out.contains(&a) {
             out.push(a);
         }
+    }
+    if seen.is_ipv4() {
+        out.push(seen);
     }
     out
 }
@@ -140,7 +146,7 @@ impl Registry {
         if let Some(c) = inner.clients.remove(&id) {
             if let Some(req) = c.busy {
                 // After Allow the two are in their direct session: nothing to tell.
-                let pending = inner.requests.get(&req).is_some_and(|r| r.state == ReqState::Pending);
+                let pending = inner.requests.get(&req).is_some_and(|r| r.state != ReqState::Allowed);
                 let tell = pending.then_some(Signal::Gone { reason: GoneReason::Closed });
                 self.drop_request(inner, req, tell);
             }
@@ -173,6 +179,11 @@ impl Registry {
             Signal::Abandon { .. } => {
                 log::info!("controller @{} → {id}: wrong code", inner.requests[&req].login);
                 self.drop_request(&mut inner, req, Some(Signal::Gone { reason: GoneReason::WrongCode }));
+            }
+            // Only once, and only after the controller proved the code: before
+            // that nobody gets an address or a relay ticket.
+            Signal::Answer { allow: true, .. } if inner.requests[&req].state != ReqState::Confirmed => {
+                log::debug!("client {id}: Allow out of turn for request {req}");
             }
             Signal::Answer { allow: true, addrs, .. } => {
                 // The client's session uses the socket of its link to us, so
@@ -250,19 +261,24 @@ impl Registry {
         Some(req)
     }
 
-    fn to_client(&self, req: u64, m: impl FnOnce(u64) -> Signal) {
-        let inner = self.inner.lock().unwrap();
-        if let Some(r) = inner.requests.get(&req) {
-            if let Some(c) = inner.clients.get(&r.client_id) {
-                let _ = c.tx.send(m(req));
-            }
+    /// Passes the controller's PAKE confirmation on; the client may now Allow.
+    fn confirm(&self, req: u64, confirm: [u8; 32]) {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(r) = inner.requests.get_mut(&req) else { return };
+        if r.state != ReqState::Pending {
+            return;
+        }
+        r.state = ReqState::Confirmed;
+        let client_id = r.client_id;
+        if let Some(c) = inner.clients.get(&client_id) {
+            let _ = c.tx.send(Signal::PakeConfirm { req, confirm });
         }
     }
 
     /// The controller cancelled or left: a request not yet allowed ends.
     fn controller_left(&self, req: u64) {
         let mut inner = self.inner.lock().unwrap();
-        if inner.requests.get(&req).is_some_and(|r| r.state == ReqState::Pending) {
+        if inner.requests.get(&req).is_some_and(|r| r.state != ReqState::Allowed) {
             let client_id = inner.requests[&req].client_id;
             if let Some(c) = inner.clients.get(&client_id) {
                 let _ = c.tx.send(Signal::Cancelled { req });
@@ -344,7 +360,7 @@ async fn controller_task(link: SignalLink, profile: Profile, reg: Registry, ips:
             }
             Ok(Some(Signal::ControllerConfirm { confirm })) => {
                 if let Some(r) = req {
-                    reg.to_client(r, |req| Signal::PakeConfirm { req, confirm });
+                    reg.confirm(r, confirm);
                 }
             }
             Ok(Some(Signal::Cancel)) => {

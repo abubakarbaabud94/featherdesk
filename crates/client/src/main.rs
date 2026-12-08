@@ -340,7 +340,10 @@ async fn session(
     }
     ui.update(Update::Status(format!("Waiting for @{} to connect…", a.controller.login)));
 
-    let end = match accept(peer, link, &a, cmds).await {
+    let accepted = accept(peer, link, &a, cmds).await;
+    // One session at a time: refuse anyone else from now on.
+    peer.stop_sessions();
+    let end = match accepted {
         Ok(session) => share(&session, &a, cmds, ui).await,
         Err(end) => Ok(end),
     };

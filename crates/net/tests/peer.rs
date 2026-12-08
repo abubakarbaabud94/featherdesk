@@ -149,3 +149,14 @@ async fn shutdown_with_signal_link_open_is_quick() {
     let r = tokio::time::timeout(Duration::from_secs(2), theirs.recv()).await.unwrap();
     assert!(matches!(r, Ok(None)), "{r:?}");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn stopped_peer_accepts_no_sessions() {
+    let client = Peer::bind(any_local()).unwrap();
+    let id = Identity::generate();
+    client.accept_sessions(&id).unwrap();
+    client.stop_sessions();
+    let controller = Peer::bind(any_local()).unwrap();
+    let r = tokio::time::timeout(Duration::from_secs(2), controller.connect(local_port(client.local_addr().port()), id.fingerprint())).await;
+    assert!(!matches!(r, Ok(Ok(_))), "a stopped peer accepted a session");
+}

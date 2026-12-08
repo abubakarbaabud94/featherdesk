@@ -7,6 +7,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use featherdesk_net::Peer;
+use featherdesk_proto::MAX_CANDIDATES;
 
 /// How often to punch, and for how long.
 pub const PUNCH_EVERY: Duration = Duration::from_millis(100);
@@ -28,7 +29,8 @@ pub fn candidates(local_ip: Option<IpAddr>, port: u16) -> Vec<SocketAddr> {
 }
 
 /// Punches towards `to` and binds to `relay` until aborted.
-pub async fn reach_out(peer: Peer, to: Vec<SocketAddr>, relay: Option<(SocketAddr, [u8; 16])>) {
+pub async fn reach_out(peer: Peer, mut to: Vec<SocketAddr>, relay: Option<(SocketAddr, [u8; 16])>) {
+    to.truncate(MAX_CANDIDATES);
     let start = tokio::time::Instant::now();
     let mut punch = tokio::time::interval(PUNCH_EVERY);
     let mut bind = tokio::time::interval(BIND_EVERY);
@@ -115,5 +117,20 @@ mod tests {
         assert!(binds >= 2, "{binds} binds");
         // Nothing after the abort (drain already waited 300 ms of quiet).
         assert_eq!(drain(&controller, |_| true), 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn reach_out_punches_at_most_max_candidates() {
+        let targets: Vec<UdpSocket> = (0..MAX_CANDIDATES + 3).map(|_| UdpSocket::bind("127.0.0.1:0").unwrap()).collect();
+        for s in &targets {
+            s.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        }
+        let peer = Peer::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let to = targets.iter().map(|s| s.local_addr().unwrap()).collect();
+        let task = tokio::spawn(reach_out(peer, to, None));
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        task.abort();
+        let reached = targets.iter().filter(|s| drain(s, |d| d == PUNCH) > 0).count();
+        assert_eq!(reached, MAX_CANDIDATES);
     }
 }

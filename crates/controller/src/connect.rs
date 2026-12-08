@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
 use featherdesk_net::{ControllerPake, Fingerprint, Peer, Secret, Session, SignalLink};
-use featherdesk_proto::{GoneReason, RelayTicket, SessionCode, Signal};
+use featherdesk_proto::{GoneReason, MAX_CANDIDATES, RelayTicket, SessionCode, Signal};
 
 #[derive(Debug)]
 pub enum Outcome {
@@ -167,8 +167,10 @@ pub async fn establish(
 /// How often the controller (re)binds to the relay while connecting.
 const RELAY_BIND_EVERY: Duration = Duration::from_millis(200);
 
-/// Connects to every address at once; the first authenticated session wins
-/// and the other attempts are dropped.
+/// Connects to every address at once; the first handshake that completes
+/// wins and the other attempts are dropped. Only the winner is then
+/// authenticated, so the client (which takes the first connection that
+/// proves the key) ends up on the same one.
 async fn race(
     peer: &Peer,
     addrs: &[SocketAddr],
@@ -176,18 +178,18 @@ async fn race(
     auth: Secret,
 ) -> Result<(Session, SocketAddr)> {
     let mut tries = tokio::task::JoinSet::new();
-    for &addr in addrs {
+    for &addr in addrs.iter().take(MAX_CANDIDATES) {
         let peer = peer.clone();
-        tries.spawn(async move {
-            let session = peer.connect(addr, client_fp).await?;
-            session.authenticate(&auth).await?;
-            Ok::<_, featherdesk_net::NetError>((session, addr))
-        });
+        tries.spawn(async move { peer.connect(addr, client_fp).await.map(|s| (s, addr)) });
     }
     let mut last = anyhow!("the client sent no address");
     while let Some(done) = tries.join_next().await {
         match done {
-            Ok(Ok(won)) => return Ok(won),
+            Ok(Ok((session, addr))) => {
+                drop(tries);
+                session.authenticate(&auth).await?;
+                return Ok((session, addr));
+            }
             Ok(Err(e)) => last = anyhow!("{e}"),
             Err(e) => last = anyhow!("{e}"),
         }
@@ -502,5 +504,61 @@ mod tests {
                 && t < DIRECT_WAIT + Duration::from_secs(1),
             "took {t:?}"
         );
+    }
+
+    /// Two candidates reach the same client (as LAN and loopback do on one
+    /// PC): both sides must end up on the same connection, every time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_good_addresses_give_one_agreed_session() {
+        for round in 0..20 {
+            let auth = Secret::generate();
+            let (cli, fp, accepting) = client_peer(auth);
+            let good = local(cli.local_addr().port());
+            let (mine, _) = establish(
+                &any(),
+                "127.0.0.1".parse().unwrap(),
+                &[good, good],
+                None,
+                fp,
+                &auth,
+                false,
+                &|_| {},
+            )
+            .await
+            .unwrap();
+            let theirs = accepting.await.unwrap().unwrap();
+            theirs
+                .send(&Message::VideoConfig {
+                    width: round,
+                    height: 1,
+                })
+                .await
+                .unwrap();
+            let got = tokio::time::timeout(Duration::from_secs(2), mine.recv()).await;
+            assert!(
+                matches!(got, Ok(Ok(Some(Message::VideoConfig { width, .. }))) if width == round),
+                "round {round}: {got:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn establish_tries_at_most_max_candidates() {
+        let auth = Secret::generate();
+        let (cli, fp, _accepting) = client_peer(auth);
+        let mut addrs = vec![DEAD.parse().unwrap(); featherdesk_proto::MAX_CANDIDATES];
+        addrs.push(local(cli.local_addr().port()));
+        let r = establish(
+            &any(),
+            "127.0.0.1".parse().unwrap(),
+            &addrs,
+            None,
+            fp,
+            &auth,
+            false,
+            &|_| {},
+        )
+        .await;
+        assert!(r.is_err(), "the address past the cap was dialled");
     }
 }

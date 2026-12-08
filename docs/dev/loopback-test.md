@@ -41,9 +41,34 @@ code. Largest modules mapped into the client (image size):
 | libmfx64-gen.dll (oneVPL encoder) | 20 MB |
 
 The 40 MB target was set before measuring what a D3D11 + Media Foundation
-pipeline costs on this driver. It is recorded as missed, not tuned silently;
-options (CPU colour conversion, dropping VIDEO_SUPPORT, revising the target)
-are a follow-up.
+pipeline costs on this driver. It is recorded as missed, not tuned silently.
+
+### Per-stage breakdown (`cargo run --release --example memprobe -p featherdesk-platform -- <mode>`)
+
+Private bytes added by each stage, created one after another as the client does:
+
+| Stage | + private MB | Notes |
+|---|---|---|
+| D3D11 device | 27 | Same with or without `VIDEO_SUPPORT`. Floor of any GPU path. |
+| DXGI `DuplicateOutput` | 0 | |
+| BGRA copy texture 1920×1200 | 14 | On an iGPU, textures count as process memory |
+| 3 NV12 textures 1728×1080 | 11 | |
+| Video processor (enumerator + VP) | 23 | |
+| HW H.264 encoder (created) | 38 | after the VP; ~54 when created alone |
+| HW encoder running | 13 | ~29 when alone |
+| **Total, hardware** | **~129** | |
+| SW encoder running (Microsoft MFT) | +126 over the capturer | ~205 total |
+
+Encoder alone at 1280×720 instead of 1728×1080: 59 MB instead of 83 MB.
+
+Conclusion: with Intel hardware encoding the floor is about 28 MB (device) +
+~45 MB (encoder) before any frame is captured, so 40 MB cannot be reached on
+this path. Avoidable pieces: the BGRA copy (~14 MB, if the video processor
+accepts the duplicated texture directly), a ring of 2 instead of 3 (~4 MB), and
+a smaller encode size (~20 MB at 720p). Reaching ~40 MB needs a path with no
+GPU device at all (GDI capture + a small CPU encoder such as OpenH264), at the
+cost of CPU time. Emptying the working set makes Task Manager show < 1 MB
+but only pages memory out; it is not a real saving.
 
 Colour check: regression tests in `vp.rs` (white and alpha through capture and
 display conversion) and `win_decoder::roundtrip_white` pass, so the picture

@@ -8,6 +8,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use std::time::Duration;
 
+use super::integrity::{keyboard_target_outranks_us, mouse_target_outranks_us};
 use crate::{Injected, Rect, Tracker, to_virtual_desk};
 
 /// Tag on every event this injector sends (`dwExtraInfo`). A controller on
@@ -63,7 +64,26 @@ impl Drop for Injector {
 
 /// One event through SendInput. `ReleaseAll` never gets here (the tracker
 /// expands it).
+///
+/// Windows silently drops input aimed at an elevated window yet SendInput
+/// reports success, so the target is checked first: a press is not sent
+/// (Blocked); a release is sent anyway but still reported Blocked, so the
+/// tracker sends it again once the window is gone.
 fn send_event(ev: &InputEvent, monitor: Option<Rect>) -> Injected {
+    let (higher, down) = match *ev {
+        InputEvent::Key { down, .. } => (keyboard_target_outranks_us(), down),
+        InputEvent::MouseButton { down, .. } => (mouse_target_outranks_us(), down),
+        InputEvent::Wheel { .. } => (mouse_target_outranks_us(), true),
+        InputEvent::MouseMove { .. } | InputEvent::ReleaseAll => (false, false),
+    };
+    if higher && down {
+        return Injected::Blocked;
+    }
+    let sent = send_raw(ev, monitor);
+    if higher { Injected::Blocked } else { sent }
+}
+
+fn send_raw(ev: &InputEvent, monitor: Option<Rect>) -> Injected {
     match *ev {
         InputEvent::ReleaseAll => Injected::Done,
         InputEvent::MouseMove { x, y } => {

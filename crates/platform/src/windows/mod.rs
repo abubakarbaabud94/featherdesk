@@ -7,6 +7,7 @@ mod mf;
 mod render;
 mod device;
 mod input;
+mod integrity;
 mod vp;
 
 pub use capture::DxgiCapturer;

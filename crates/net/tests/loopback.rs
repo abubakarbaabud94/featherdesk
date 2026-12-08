@@ -211,3 +211,27 @@ async fn sender_is_backpressured() {
     let n = sent.load(Ordering::SeqCst);
     assert!(n <= MAX_FRAMES_IN_FLIGHT as usize, "sender queued {n} frames without the receiver reading");
 }
+
+/// Review fix: a message sent right before `shutdown` must still arrive
+/// (the client's "restarting as administrator" notice, the controller's Bye).
+#[tokio::test(flavor = "current_thread")]
+async fn message_before_shutdown_is_delivered() {
+    let id = Identity::generate();
+    let listener = Listener::bind(any_local(), &id).unwrap();
+    let addr = listener.local_addr();
+    let fp = id.fingerprint();
+
+    let controller = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let c = connect(addr, fp).await.unwrap();
+            c.send(&Message::RestartingElevated).await.unwrap();
+            c.shutdown("bye").await;
+        });
+        drop(rt);
+    });
+    let client = listener.accept().await.unwrap();
+    tokio::task::spawn_blocking(move || controller.join().unwrap()).await.unwrap();
+    let msg = tokio::time::timeout(Duration::from_secs(3), client.recv()).await.expect("nothing within 3 s");
+    assert!(matches!(msg, Ok(Some(Message::RestartingElevated))), "got {msg:?}");
+}

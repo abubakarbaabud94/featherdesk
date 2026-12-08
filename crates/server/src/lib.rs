@@ -1,0 +1,6 @@
+//! featherdesk-server: GitHub login, session codes and the PAKE relay.
+
+pub mod config;
+pub mod github;
+pub mod login;
+pub mod store;

@@ -84,6 +84,54 @@ fn input_messages_roundtrip() {
 }
 
 #[test]
-fn protocol_version_is_2() {
-    assert_eq!(PROTOCOL_VERSION, 2);
+fn protocol_version_is_3() {
+    assert_eq!(PROTOCOL_VERSION, 3);
+}
+
+fn profile() -> Profile {
+    Profile { github_id: 42, login: "helper".into(), name: Some("A Helper".into()), account_age_days: 400, avatar_png: vec![1, 2, 3] }
+}
+
+fn all_signals() -> Vec<Signal> {
+    let addrs: Vec<std::net::SocketAddr> = vec!["192.168.1.5:5000".parse().unwrap(), "[fe80::1]:5000".parse().unwrap()];
+    vec![
+        Signal::Hello { version: SIGNAL_VERSION },
+        Signal::Error { reason: "nope".into() },
+        Signal::Register,
+        Signal::PakeReply { req: 7, pake: vec![9; 33], confirm: [1; 32], fingerprint: [2; 32] },
+        Signal::Abandon { req: 7 },
+        Signal::Answer { req: 7, allow: true, addrs: addrs.clone() },
+        Signal::Report { req: 7 },
+        Signal::SessionOver { req: 7 },
+        Signal::Registered { id: 123_456_789 },
+        Signal::Request { req: 7, pake: vec![8; 33], controller: profile() },
+        Signal::PakeConfirm { req: 7, confirm: [3; 32] },
+        Signal::Cancelled { req: 7 },
+        Signal::Resume { token: [4; 32] },
+        Signal::StartLogin,
+        Signal::Connect { id: 123_456_789, pake: vec![7; 33] },
+        Signal::ControllerConfirm { confirm: [5; 32] },
+        Signal::Cancel,
+        Signal::LoginCode { user_code: "ABCD-1234".into(), verification_uri: "https://github.com/login/device".into(), expires_in_s: 900 },
+        Signal::LoggedIn { token: [6; 32], profile: profile() },
+        Signal::LoginRequired,
+        Signal::LoginFailed { reason: "expired".into() },
+        Signal::NoSuchCode,
+        Signal::Busy,
+        Signal::ClientPake { pake: vec![6; 33], confirm: [7; 32], fingerprint: [8; 32] },
+        Signal::Allowed { addrs },
+        Signal::Denied,
+        Signal::Gone { reason: GoneReason::Closed },
+        Signal::Gone { reason: GoneReason::WrongCode },
+    ]
+}
+
+#[test]
+fn signal_roundtrip() {
+    for m in all_signals() {
+        let enc = encode(&m);
+        let (dec, used): (Signal, usize) = decode(&enc).unwrap();
+        assert_eq!(dec, m);
+        assert_eq!(used, enc.len());
+    }
 }

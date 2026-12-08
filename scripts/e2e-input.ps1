@@ -2,7 +2,8 @@
 .SYNOPSIS
   Loopback input check: clicks a test text box through the controller, types "hi",
   then holds Shift through the controller and closes it; Shift must be released.
-  Moves the real mouse and needs an unlocked desktop. Build with `cargo build --release` first.
+  Goes through a local server with the fake GitHub login (see fd-common.ps1).
+  Moves the real mouse and needs an unlocked desktop.
 #>
 param([string]$Repo = (Split-Path $PSScriptRoot -Parent), [string]$Log = (Join-Path $env:TEMP "featherdesk-e2e"))
 $ErrorActionPreference = "Stop"
@@ -43,14 +44,21 @@ Add-Type -AssemblyName System.Windows.Forms
 $target = Start-Process powershell -ArgumentList "-NoProfile","-WindowStyle","Hidden","-Command",$targetScript -PassThru
 Start-Sleep 3
 
-$env:RUST_LOG = "featherdesk_client=debug,info"
-$c = Start-Process "$Repo\target\release\featherdesk-client.exe" -RedirectStandardOutput "$Log\c.out" -RedirectStandardError "$Log\c.err" -PassThru -WindowStyle Hidden
-$fp = $null; for ($i = 0; $i -lt 50 -and -not $fp; $i++) { Start-Sleep -Milliseconds 100; $m = Select-String -Path "$Log\c.out" -Pattern "fingerprint: (\w+)" -ErrorAction SilentlyContinue; if ($m) { $fp = $m.Matches[0].Groups[1].Value } }
-$secret = (Select-String -Path "$Log\c.out" -Pattern "secret: (\w+)").Matches[0].Groups[1].Value
-$k = Start-Process "$Repo\target\release\featherdesk.exe" -ArgumentList "--connect","127.0.0.1:47000","--fingerprint",$fp,"--secret",$secret -PassThru -NoNewWindow -RedirectStandardError "$Log\k.err"
-Start-Sleep 3
-$k.Refresh(); $kh = $k.MainWindowHandle
-$ch = [W]::FindWindow("featherdesk.client", $null)
+# Server (fake GitHub login), client, controller by session code, then Allow.
+. "$PSScriptRoot\fd-common.ps1"
+Invoke-FdBuild $Repo
+$server = Start-FdServer $Repo $Log
+$c = Start-FdClient $Repo $Log $server.Fingerprint "c"
+$code = Wait-FdCode "$Log\c.err"
+if (-not $code) { throw "the client showed no code (see $Log\c.err)" }
+$k = Start-FdController $Repo $Log $server.Fingerprint $code "k"
+$dialog = Find-FdRequest 10
+if ($dialog -eq [IntPtr]::Zero) { throw "no request dialog" }
+Invoke-FdClick $dialog $FdAllow
+if (-not (Wait-FdLog "$Log\k.err" "remote screen" 10)) { throw "no session after Allow (see $Log\k.err)" }
+Start-Sleep 2
+$kh = [Fd]::FindWindowW("featherdesk.controller", [NullString]::Value)
+$ch = [Fd]::FindWindowW("featherdesk.client", [NullString]::Value)
 [W]::MoveWindow($kh, [int]($sw/2), 0, [int]($sw/2), [int]($sh/2), $true) | Out-Null
 if ($ch -ne [IntPtr]::Zero) { [W]::MoveWindow($ch, $sw - 420, $sh - 220, 400, 170, $true) | Out-Null }
 Start-Sleep 2
@@ -99,9 +107,12 @@ try {
 } finally {
   [W]::keybd_event(0x10, 0x2A, 2, [UIntPtr]::Zero)  # make sure Shift is up
 }
-$k.WaitForExit(5000) | Out-Null; $c.WaitForExit(5000) | Out-Null
-"exited: controller $($k.HasExited), client $($c.HasExited)"
+$k.WaitForExit(5000) | Out-Null
+"exited: controller $($k.HasExited)"
 Stop-Process -Id $target.Id -ErrorAction SilentlyContinue
-if (-not $c.HasExited) { Stop-Process -Id $c.Id }
+# The client stays up with a new code after a session: close it and the server.
+$c.CloseMainWindow() | Out-Null
+if (-not $c.WaitForExit(5000)) { Stop-Process -Id $c.Id }
+Stop-Process -Id $server.Process.Id -ErrorAction SilentlyContinue
 "client log:"; Get-Content "$Log\c.err"
 "controller log:"; Get-Content "$Log\k.err"

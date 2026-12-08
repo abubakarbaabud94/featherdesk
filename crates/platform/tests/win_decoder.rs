@@ -43,3 +43,23 @@ fn size_change_midstream() {
     let frames = roundtrip(&dev, &mut enc, &mut dec, small, 10, 10 * 33_333);
     assert_eq!(frames.last().expect("no decoded frame after size change").size, small);
 }
+
+/// Bug hunt: the loopback picture was darker than the screen. White (studio 235) must survive the codec.
+#[test]
+fn roundtrip_white() {
+    let dev = D3DDevice::new().unwrap();
+    let hd = Size { width: 1280, height: 720 };
+    let mut enc = MfEncoder::new(&dev, hd, 4_000_000, true).unwrap();
+    let mut dec = MfDecoder::new(&dev).unwrap();
+    let frame = solid_nv12(&dev, hd, 235, 128, 128).unwrap();
+    let mut last = None;
+    for i in 0..10u64 {
+        if let Some(e) = enc.encode(&frame, i * 33_333, i == 0).unwrap() {
+            if let Some(d) = dec.decode(&e.data, e.ts_us).unwrap() {
+                last = Some(d);
+            }
+        }
+    }
+    let mean = read_nv12_luma_mean(&dev, &last.expect("no decoded frame")).unwrap();
+    assert!((mean - 235.0).abs() <= 4.0, "white luma {mean}");
+}

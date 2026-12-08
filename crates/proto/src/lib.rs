@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 pub const MAX_MESSAGE_LEN: usize = 8 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -16,6 +16,37 @@ pub enum Message {
     VideoConfig { width: u32, height: u32 },
     RequestKeyframe,
     Bye { reason: String },
+    /// Controller → client: one mouse or keyboard event.
+    Input(InputEvent),
+    /// Client → controller: input was refused because an elevated window
+    /// (or the secure desktop) is in front.
+    InputBlocked,
+    /// Client → controller: the client is relaunching as administrator and
+    /// this session is about to end.
+    RestartingElevated,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+    X1,
+    X2,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputEvent {
+    /// Position on the remote picture: 0..=65535 from the left/top edge to
+    /// the right/bottom edge.
+    MouseMove { x: u16, y: u16 },
+    MouseButton { button: MouseButton, down: bool },
+    /// Windows wheel units: 120 per notch.
+    Wheel { delta: i16, horizontal: bool },
+    /// Hardware scan code; `extended` is the E0 prefix (arrows, right Ctrl...).
+    Key { scan: u16, extended: bool, down: bool },
+    /// Release every key and button the controller is holding down.
+    ReleaseAll,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

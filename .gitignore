@@ -1,0 +1,7 @@
+target/
+*.db
+*.sqlite
+.env*
+*.log
+config.local.toml
+.superpowers/

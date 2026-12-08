@@ -1,0 +1,70 @@
+//! featherdesk wire protocol: control messages and video frames.
+//!
+//! Control messages travel on one QUIC bi-stream, each prefixed with a
+//! little-endian `u32` length. A video frame fills one QUIC uni-stream on its
+//! own, so it carries no prefix.
+
+use serde::{Deserialize, Serialize};
+
+pub const PROTOCOL_VERSION: u16 = 1;
+pub const MAX_MESSAGE_LEN: usize = 8 * 1024 * 1024;
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub enum Message {
+    Hello { version: u16 },
+    /// Video is always H.264 Annex-B in v1.
+    VideoConfig { width: u32, height: u32 },
+    RequestKeyframe,
+    Bye { reason: String },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct VideoFrame {
+    pub seq: u64,
+    pub ts_us: u64,
+    pub keyframe: bool,
+    pub data: Vec<u8>,
+}
+
+#[derive(thiserror::Error, Debug, PartialEq)]
+pub enum ProtoError {
+    #[error("incomplete")]
+    Incomplete,
+    #[error("message too large: {0}")]
+    TooLarge(usize),
+    #[error("malformed: {0}")]
+    Malformed(String),
+}
+
+pub fn encode_message(m: &Message) -> Vec<u8> {
+    let body = postcard::to_allocvec(m).expect("Message always serializes");
+    let mut out = Vec::with_capacity(4 + body.len());
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+/// Decodes one length-prefixed message from the front of `buf`.
+/// Returns the message and the number of bytes it occupied.
+pub fn decode_message(buf: &[u8]) -> Result<(Message, usize), ProtoError> {
+    let Some(prefix) = buf.get(..4) else {
+        return Err(ProtoError::Incomplete);
+    };
+    let len = u32::from_le_bytes(prefix.try_into().unwrap()) as usize;
+    if len > MAX_MESSAGE_LEN {
+        return Err(ProtoError::TooLarge(len));
+    }
+    let Some(body) = buf.get(4..4 + len) else {
+        return Err(ProtoError::Incomplete);
+    };
+    let m = postcard::from_bytes(body).map_err(|e| ProtoError::Malformed(e.to_string()))?;
+    Ok((m, 4 + len))
+}
+
+pub fn encode_frame(f: &VideoFrame) -> Vec<u8> {
+    postcard::to_allocvec(f).expect("VideoFrame always serializes")
+}
+
+pub fn decode_frame(buf: &[u8]) -> Result<VideoFrame, ProtoError> {
+    postcard::from_bytes(buf).map_err(|e| ProtoError::Malformed(e.to_string()))
+}

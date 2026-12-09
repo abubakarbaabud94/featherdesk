@@ -16,6 +16,7 @@ use crate::github::GitHub;
 use crate::login;
 use crate::relay::{Relay, Usage};
 use crate::store::Store;
+use crate::tcp::Tunnels;
 
 type Tx = UnboundedSender<Signal>;
 
@@ -62,31 +63,33 @@ pub struct Registry {
     next_req: Arc<AtomicU64>,
     store: Arc<Mutex<Store>>,
     relay: Option<Relay>,
+    tunnels: Tunnels,
 }
 
 /// Candidates worth sending: IPv4 only (Plan 4), no duplicates, at most
-/// `MAX_CANDIDATES`, always including `seen` (the address the server saw).
-fn candidates(addrs: Vec<SocketAddr>, seen: SocketAddr) -> Vec<SocketAddr> {
+/// `MAX_CANDIDATES`, always including `seen` (the address the server saw;
+/// `None` for an app on a TCP tunnel, which has no UDP address).
+fn candidates(addrs: Vec<SocketAddr>, seen: Option<SocketAddr>) -> Vec<SocketAddr> {
     let mut out: Vec<SocketAddr> = Vec::with_capacity(MAX_CANDIDATES);
-    let room = if seen.is_ipv4() { MAX_CANDIDATES - 1 } else { MAX_CANDIDATES };
+    let seen = seen.filter(SocketAddr::is_ipv4);
+    let room = if seen.is_some() { MAX_CANDIDATES - 1 } else { MAX_CANDIDATES };
     for a in addrs.into_iter().filter(SocketAddr::is_ipv4) {
         if out.len() == room {
             break;
         }
-        if a != seen && !out.contains(&a) {
+        if Some(a) != seen && !out.contains(&a) {
             out.push(a);
         }
     }
-    if seen.is_ipv4() {
-        out.push(seen);
-    }
+    out.extend(seen);
     out
 }
 
 /// The metadata line logged when an allowed session ends (never content).
 pub fn session_summary(login: &str, client: u32, secs: u64, usage: Usage) -> String {
     if usage.relayed {
-        format!("session @{login} → {client}: {secs} s, relay, {:.1} MB", usage.bytes as f64 / 1e6)
+        let path = if usage.tcp { "tcp relay" } else { "relay" };
+        format!("session @{login} → {client}: {secs} s, {path}, {:.1} MB", usage.bytes as f64 / 1e6)
     } else {
         format!("session @{login} → {client}: {secs} s, direct")
     }
@@ -105,8 +108,18 @@ fn random_id(taken: &HashMap<u32, ClientEntry>) -> u32 {
 }
 
 impl Registry {
-    pub fn new(store: Arc<Mutex<Store>>, relay: Option<Relay>) -> Registry {
-        Registry { inner: Arc::default(), next_req: Arc::new(AtomicU64::new(1)), store, relay }
+    pub fn new(store: Arc<Mutex<Store>>, relay: Option<Relay>, tunnels: Tunnels) -> Registry {
+        Registry { inner: Arc::default(), next_req: Arc::new(AtomicU64::new(1)), store, relay, tunnels }
+    }
+
+    /// The app's real address, and the address to offer as its candidate
+    /// (none when it came through a TCP tunnel).
+    fn seen(&self, link: &SignalLink) -> (SocketAddr, Option<SocketAddr>) {
+        let remote = link.remote_addr();
+        match self.tunnels.real(remote) {
+            Some(real) => (real, None),
+            None => (remote, Some(remote)),
+        }
     }
 
     /// Ends a request, telling the controller `to_controller`. An allowed one
@@ -154,7 +167,7 @@ impl Registry {
     }
 
     /// A message from client `id` about one of its requests.
-    fn from_client(&self, id: u32, client_addr: SocketAddr, m: Signal) {
+    fn from_client(&self, id: u32, client_addr: Option<SocketAddr>, m: Signal) {
         let mut inner = self.inner.lock().unwrap();
         let req_of = |m: &Signal| match m {
             Signal::PakeReply { req, .. }
@@ -307,7 +320,7 @@ async fn next(link: &SignalLink, rx: &mut UnboundedReceiver<Signal>) -> Result<O
 }
 
 async fn client_task(link: SignalLink, reg: Registry, ips: ClientIps) {
-    let addr = link.remote_addr();
+    let (addr, candidate) = reg.seen(&link);
     let (tx, mut rx) = unbounded_channel();
     let mut id = None;
     let mut first = Some(Signal::Register);
@@ -331,7 +344,7 @@ async fn client_task(link: SignalLink, reg: Registry, ips: ClientIps) {
             }
             Ok(Some(m)) => {
                 if let Some(id) = id {
-                    reg.from_client(id, addr, m);
+                    reg.from_client(id, candidate, m);
                 }
             }
             Ok(None) | Err(_) => break,
@@ -346,7 +359,7 @@ async fn client_task(link: SignalLink, reg: Registry, ips: ClientIps) {
 }
 
 async fn controller_task(link: SignalLink, profile: Profile, reg: Registry, ips: ClientIps) {
-    let seen = link.remote_addr();
+    let (_, seen) = reg.seen(&link);
     let (tx, mut rx) = unbounded_channel();
     let mut req: Option<u64> = None;
     loop {
@@ -383,7 +396,12 @@ const FIRST_MESSAGE_WAIT: std::time::Duration = std::time::Duration::from_secs(1
 /// Serves apps on `listener` until it closes.
 /// With `relay`, allowed sessions get relay tickets for when no direct path works.
 pub async fn serve_on(listener: SignalListener, gh: Arc<dyn GitHub>, store: Arc<Mutex<Store>>, relay: Option<Relay>) {
-    let reg = Registry::new(store.clone(), relay);
+    serve_with(listener, gh, store, relay, Tunnels::default()).await
+}
+
+/// `serve_on`, knowing which links come through the TCP front's `tunnels`.
+pub async fn serve_with(listener: SignalListener, gh: Arc<dyn GitHub>, store: Arc<Mutex<Store>>, relay: Option<Relay>, tunnels: Tunnels) {
+    let reg = Registry::new(store.clone(), relay, tunnels);
     let ips = ClientIps::default();
     loop {
         let incoming = match listener.incoming().await {

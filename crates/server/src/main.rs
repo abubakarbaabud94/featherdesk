@@ -8,7 +8,8 @@ use featherdesk_net::{Identity, SignalListener};
 use featherdesk_server::config::Config;
 use featherdesk_server::github::GitHub;
 use featherdesk_server::relay::Relay;
-use featherdesk_server::rendezvous::serve_on;
+use featherdesk_server::rendezvous::serve_with;
+use featherdesk_server::tcp::{TcpFront, Tunnels};
 use featherdesk_server::store::Store;
 
 fn main() {
@@ -67,8 +68,15 @@ fn run() -> Result<()> {
             }
             None => None,
         };
+        let tunnels = Tunnels::default();
+        if cfg.tcp_fallback {
+            let front = TcpFront::bind(cfg.listen, &id, listener.local_addr(), relay.clone(), tunnels.clone())
+                .await
+                .with_context(|| format!("cannot listen on TCP {}", cfg.listen))?;
+            println!("tcp on {}", front.local_addr());
+        }
         tokio::select! {
-            _ = serve_on(listener, gh, store, relay) => {}
+            _ = serve_with(listener, gh, store, relay, tunnels) => {}
             _ = tokio::signal::ctrl_c() => log::info!("stopping"),
         }
         Ok(())

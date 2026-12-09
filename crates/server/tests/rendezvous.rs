@@ -309,6 +309,10 @@ fn summary_names_path_and_bytes() {
         session_summary("a", 123_456_789, 75, Usage { bytes: 2_400_000, relayed: true, tcp: false }),
         "session @a \u{2192} 123456789: 75 s, relay, 2.4 MB"
     );
+    assert_eq!(
+        session_summary("a", 123_456_789, 75, Usage { bytes: 2_400_000, relayed: true, tcp: true }),
+        "session @a \u{2192} 123456789: 75 s, tcp relay, 2.4 MB"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]

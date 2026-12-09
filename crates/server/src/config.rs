@@ -15,6 +15,10 @@ pub struct Config {
     /// UDP address of the relay for sessions without a direct path; none if absent.
     #[serde(default)]
     pub relay_listen: Option<SocketAddr>,
+    /// Also serve TLS tunnels on TCP, same address and port as `listen`,
+    /// for apps whose UDP is blocked.
+    #[serde(default)]
+    pub tcp_fallback: bool,
 }
 
 impl Config {
@@ -35,11 +39,13 @@ mod tests {
         assert_eq!(c.database, std::path::PathBuf::from("featherdesk.db"));
         assert_eq!(c.github_client_id, "<your OAuth app client id>");
         assert_eq!(c.relay_listen, Some("127.0.0.1:47101".parse().unwrap()));
+        assert!(c.tcp_fallback);
         let no_relay = Config::from_toml("listen = \"127.0.0.1:1\"
 identity_file = \"a\"
 database = \"b\"
 github_client_id = \"c\"").unwrap();
         assert_eq!(no_relay.relay_listen, None);
+        assert!(!no_relay.tcp_fallback);
         assert!(Config::from_toml("listen = 5").is_err());
     }
 }

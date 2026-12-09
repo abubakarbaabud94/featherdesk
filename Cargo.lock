@@ -390,6 +390,7 @@ dependencies = [
  "featherdesk-net",
  "featherdesk-platform",
  "featherdesk-proto",
+ "featherdesk-server",
  "log",
  "tokio",
  "windows",

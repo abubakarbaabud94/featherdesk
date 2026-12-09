@@ -6,8 +6,8 @@
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
-use featherdesk_net::Peer;
-use featherdesk_proto::MAX_CANDIDATES;
+use featherdesk_net::{Fingerprint, NetError, Peer, SignalLink};
+use featherdesk_proto::{MAX_CANDIDATES, RelayTicket, TunnelOpen};
 
 /// How often to punch, and for how long.
 pub const PUNCH_EVERY: Duration = Duration::from_millis(100);
@@ -44,6 +44,13 @@ pub async fn reach_out(peer: Peer, mut to: Vec<SocketAddr>, relay: Option<(Socke
             },
         }
     }
+}
+
+/// For a client on a TCP link (no UDP): its end of the relay allocation,
+/// through a TCP tunnel to the server it is linked to. Sessions are
+/// accepted on the returned peer.
+pub async fn relay_tunnel(link: &SignalLink, server_fp: Fingerprint, ticket: RelayTicket) -> Result<Peer, NetError> {
+    Peer::tunnel(link.remote_addr(), server_fp, TunnelOpen::Relay { token: ticket.token }).await
 }
 
 /// A running `reach_out`, stopped when replaced or dropped.
@@ -132,5 +139,48 @@ mod tests {
         task.abort();
         let reached = targets.iter().filter(|s| drain(s, |d| d == PUNCH) > 0).count();
         assert_eq!(reached, MAX_CANDIDATES);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn relay_tunnel_accepts_controller_session() {
+        use featherdesk_net::{Identity, Secret, SignalListener};
+        use featherdesk_proto::RelayTicket;
+        use featherdesk_server::github::FakeGitHub;
+        use featherdesk_server::relay::Relay;
+        use featherdesk_server::rendezvous::serve_with;
+        use featherdesk_server::store::Store;
+        use featherdesk_server::tcp::{TcpFront, Tunnels};
+        use std::sync::{Arc, Mutex};
+
+        let id = Identity::generate();
+        let relay = Relay::bind(addr("127.0.0.1:0")).await.unwrap();
+        let tunnels = Tunnels::default();
+        // The TCP front on the signal port number (retry: Windows reserves some TCP ranges).
+        let (listener, front) = loop {
+            let listener = SignalListener::bind(addr("127.0.0.1:0"), &id).unwrap();
+            let at = listener.local_addr();
+            if let Ok(front) = TcpFront::bind(at, &id, at, Some(relay.clone()), tunnels.clone()).await {
+                break (listener, front);
+            }
+        };
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        tokio::spawn(serve_with(listener, Arc::new(FakeGitHub), store, Some(relay.clone()), tunnels));
+        let al = relay.allocate();
+
+        let (_signal_peer, link) = Peer::reach(front.local_addr(), id.fingerprint(), true).await.unwrap();
+        let ticket = RelayTicket { port: relay.local_addr().port(), token: al.client };
+        let peer = relay_tunnel(&link, id.fingerprint(), ticket).await.unwrap();
+        let client_id = Identity::generate();
+        peer.accept_sessions(&client_id).unwrap();
+        let secret = Secret::generate();
+        let accepting = tokio::spawn(async move { peer.accept_authorized(&secret).await });
+
+        let controller = Peer::bind(addr("127.0.0.1:0")).unwrap();
+        controller.relay_bind(relay.local_addr(), &al.controller);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let session = controller.connect(relay.local_addr(), client_id.fingerprint()).await.unwrap();
+        session.authenticate(&secret).await.unwrap();
+        assert!(accepting.await.unwrap().is_ok());
+        assert!(relay.usage(al.id).unwrap().tcp);
     }
 }

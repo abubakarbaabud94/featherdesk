@@ -58,6 +58,8 @@ enum UiCommand {
 struct Args {
     server: SocketAddr,
     fingerprint: Fingerprint,
+    /// Carry everything over TCP, as when UDP is blocked (tests).
+    force_tcp: bool,
 }
 
 fn main() {
@@ -68,15 +70,17 @@ fn main() {
     }
 }
 
-const USAGE: &str = "usage: featherdesk-client --server <host:port> --server-fingerprint <64 hex>";
+const USAGE: &str = "usage: featherdesk-client --server <host:port> --server-fingerprint <64 hex> [--force-tcp]\n  --force-tcp    carry everything over TCP, as when UDP is blocked (for tests)";
 
 fn parse_args() -> Result<Args> {
     let (mut server, mut fingerprint) = (None, None);
+    let mut force_tcp = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--server" => server = Some(args.next().context("--server needs <host:port>")?),
             "--server-fingerprint" => fingerprint = Some(args.next().context("--server-fingerprint needs <64 hex>")?),
+            "--force-tcp" => force_tcp = true,
             "-h" | "--help" => {
                 println!("{USAGE}");
                 std::process::exit(0);
@@ -92,7 +96,7 @@ fn parse_args() -> Result<Args> {
         .next()
         .with_context(|| format!("no address for {server}"))?;
     let fingerprint = fingerprint.parse().context("bad --server-fingerprint")?;
-    Ok(Args { server, fingerprint })
+    Ok(Args { server, fingerprint, force_tcp })
 }
 
 fn run() -> Result<()> {
@@ -186,16 +190,16 @@ async fn serve(args: Args, mut cmds: mpsc::UnboundedReceiver<UiCommand>, ui: UiH
     loop {
         // One socket for the link and the sessions: the address the server
         // sees is then the one the controller can reach the session at.
-        let peer = Peer::bind(SocketAddr::from(([0, 0, 0, 0], 0)))?;
-        let link = tokio::select! {
-            l = peer.signal(args.server, args.fingerprint) => l,
+        // Without UDP, a TCP tunnel to the server instead.
+        let reached = tokio::select! {
+            r = Peer::reach(args.server, args.fingerprint, args.force_tcp) => r,
             _ = quit_requested(&mut cmds) => return Ok(()),
             _ = tokio::signal::ctrl_c() => return Ok(()),
         };
-        match link {
-            Ok(link) => {
+        match reached {
+            Ok((peer, link)) => {
                 attempt = 0;
-                let flow = run_link(&peer, &link, &mut st, &mut cmds, ui).await;
+                let flow = run_link(&peer, &link, args.fingerprint, &mut st, &mut cmds, ui).await;
                 // The server forgets this client's code and request with the link.
                 ui.update(Update::CloseRequest);
                 match flow? {
@@ -242,6 +246,7 @@ async fn send(link: &SignalLink, m: Signal) -> bool {
 async fn run_link(
     peer: &Peer,
     link: &SignalLink,
+    server_fp: Fingerprint,
     st: &mut ClientState,
     cmds: &mut mpsc::UnboundedReceiver<UiCommand>,
     ui: UiHandle,
@@ -293,7 +298,7 @@ async fn run_link(
                         None => true,
                     },
                     Some(UiCommand::Answer { allow: true }) => match st.take_approved() {
-                        Some(a) => match session(peer, link, st, a, cmds, ui).await? {
+                        Some(a) => match session(peer, link, server_fp, st, a, cmds, ui).await? {
                             End::Stopped | End::Restarting => return Ok(Flow::Quit),
                             End::Done | End::Reported | End::NoShow => send(link, Signal::Register).await,
                         },
@@ -324,25 +329,46 @@ enum End {
 
 /// After Allow: accepts sessions on the link's socket, tells the server
 /// where, waits for the controller and shares the screen. The server hears
-/// how it ended.
+/// how it ended. On a TCP link the session comes through the TCP relay.
+#[allow(clippy::too_many_arguments)]
 async fn session(
     peer: &Peer,
     link: &SignalLink,
+    server_fp: Fingerprint,
     st: &ClientState,
     a: Approved,
     cmds: &mut mpsc::UnboundedReceiver<UiCommand>,
     ui: UiHandle,
 ) -> Result<End> {
-    peer.accept_sessions(st.identity())?;
-    let addrs = reach::candidates(link.local_ip(), peer.local_addr().port());
+    let tunnel = link.is_tunnel();
+    let addrs = if tunnel {
+        vec![]
+    } else {
+        peer.accept_sessions(st.identity())?;
+        reach::candidates(link.local_ip(), peer.local_addr().port())
+    };
     if !send(link, Signal::Answer { req: a.req, allow: true, addrs }).await {
         return Ok(End::NoShow);
     }
     ui.update(Update::Status(format!("Waiting for @{} to connect…", a.controller.login)));
 
-    let accepted = accept(peer, link, &a, cmds).await;
-    // One session at a time: refuse anyone else from now on.
-    peer.stop_sessions();
+    let deadline = tokio::time::Instant::now() + ACCEPT_TIMEOUT;
+    let accepted = if tunnel {
+        match relay_end(link, server_fp, &a, cmds, deadline).await {
+            Ok(relay_peer) => {
+                relay_peer.accept_sessions(st.identity())?;
+                let r = accept(&relay_peer, link, &a, cmds, deadline).await;
+                relay_peer.stop_sessions();
+                r
+            }
+            Err(end) => Err(end),
+        }
+    } else {
+        let r = accept(peer, link, &a, cmds, deadline).await;
+        // One session at a time: refuse anyone else from now on.
+        peer.stop_sessions();
+        r
+    };
     let end = match accepted {
         Ok(session) => share(&session, &a, cmds, ui).await,
         Err(end) => Ok(end),
@@ -358,8 +384,14 @@ async fn session(
 /// Waits for the controller that knows the session key. Meanwhile, once the
 /// server sends the controller's candidates, punches towards them and binds
 /// to the relay.
-async fn accept(peer: &Peer, link: &SignalLink, a: &Approved, cmds: &mut mpsc::UnboundedReceiver<UiCommand>) -> Result<Session, End> {
-    let wait = tokio::time::timeout(ACCEPT_TIMEOUT, peer.accept_authorized(&a.keys.auth));
+async fn accept(
+    peer: &Peer,
+    link: &SignalLink,
+    a: &Approved,
+    cmds: &mut mpsc::UnboundedReceiver<UiCommand>,
+    deadline: tokio::time::Instant,
+) -> Result<Session, End> {
+    let wait = tokio::time::timeout_at(deadline, peer.accept_authorized(&a.keys.auth));
     tokio::pin!(wait);
     // Stops punching and binding however the wait ends.
     let mut reaching = reach::Reaching::default();
@@ -390,6 +422,49 @@ async fn accept(peer: &Peer, link: &SignalLink, a: &Approved, cmds: &mut mpsc::U
             }
             cmd = cmds.recv() => match cmd {
                 // Nobody is connected to tell.
+                Some(UiCommand::Restarting) => return Err(End::Restarting),
+                Some(UiCommand::Stop) | None => return Err(End::Stopped),
+                Some(UiCommand::Report) => return Err(End::Reported),
+                Some(UiCommand::Answer { .. }) => {}
+            },
+            _ = tokio::signal::ctrl_c() => return Err(End::Stopped),
+        }
+    }
+}
+
+/// A TCP-only client's way in: waits for the server's `Punch` with a relay
+/// ticket and opens its relay end through a TCP tunnel.
+async fn relay_end(
+    link: &SignalLink,
+    server_fp: Fingerprint,
+    a: &Approved,
+    cmds: &mut mpsc::UnboundedReceiver<UiCommand>,
+    deadline: tokio::time::Instant,
+) -> Result<Peer, End> {
+    loop {
+        tokio::select! {
+            msg = link.recv() => match msg {
+                Ok(Some(Signal::Punch { req, relay: Some(ticket), .. })) if req == a.req => {
+                    return reach::relay_tunnel(link, server_fp, ticket).await.map_err(|e| {
+                        log::warn!("cannot open the TCP relay: {e}");
+                        End::NoShow
+                    });
+                }
+                Ok(Some(Signal::Punch { req, relay: None, .. })) if req == a.req => {
+                    log::warn!("no relay for a TCP-only client");
+                    return Err(End::NoShow);
+                }
+                Ok(Some(other)) => log::debug!("server: ignoring {other:?} while waiting"),
+                Ok(None) | Err(_) => {
+                    log::warn!("lost the server before the relay ticket");
+                    return Err(End::NoShow);
+                }
+            },
+            _ = tokio::time::sleep_until(deadline) => {
+                log::warn!("controller did not connect within {} s", ACCEPT_TIMEOUT.as_secs());
+                return Err(End::NoShow);
+            }
+            cmd = cmds.recv() => match cmd {
                 Some(UiCommand::Restarting) => return Err(End::Restarting),
                 Some(UiCommand::Stop) | None => return Err(End::Stopped),
                 Some(UiCommand::Report) => return Err(End::Reported),

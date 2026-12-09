@@ -15,6 +15,7 @@ mod reach;
 mod reconnect;
 mod request;
 mod signal;
+mod text;
 mod ui;
 
 use std::net::{SocketAddr, ToSocketAddrs};
@@ -117,7 +118,7 @@ fn run() -> Result<()> {
                 .build()
                 .map_err(anyhow::Error::from)
                 .and_then(|rt| rt.block_on(serve(args, cmd_rx, UiHandle(win))));
-            *ended.lock().unwrap() = notice::end_notice(&result);
+            *ended.lock().unwrap() = notice::end_notice(text::lang(), &result);
             ui::post(win, WM_ENDED, 0);
             result
         })
@@ -154,7 +155,7 @@ fn run() -> Result<()> {
             match elevate::relaunch_elevated(&args) {
                 Ok(true) => {
                     ui::hide_restart();
-                    ui::show_status("Restarting as administrator…");
+                    ui::show_status(text::tr(text::lang(), text::T::Restarting));
                     let _ = cmd_tx.send(UiCommand::Restarting);
                 }
                 Ok(false) => {} // the user said No
@@ -213,7 +214,7 @@ async fn serve(args: Args, mut cmds: mpsc::UnboundedReceiver<UiCommand>, ui: UiH
             }
             Err(e) => log::warn!("cannot reach the server: {e}"),
         }
-        ui.update(Update::Status("Can't reach the server, retrying…".into()));
+        ui.update(Update::Status(text::tr(text::lang(), text::T::Retrying).into()));
         let wait = reconnect::delay(attempt);
         attempt = attempt.saturating_add(1);
         tokio::select! {
@@ -351,7 +352,7 @@ async fn session(
     if !send(link, Signal::Answer { req: a.req, allow: true, addrs }).await {
         return Ok(End::NoShow);
     }
-    ui.update(Update::Status(format!("Waiting for @{} to connect…", a.controller.login)));
+    ui.update(Update::Status(text::waiting_for(text::lang(), &a.controller.login)));
 
     let deadline = tokio::time::Instant::now() + ACCEPT_TIMEOUT;
     let accepted = if tunnel {

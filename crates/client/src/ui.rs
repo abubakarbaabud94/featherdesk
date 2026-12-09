@@ -15,6 +15,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, w};
 
+use crate::text::{T, lang, tr, viewing};
+
 /// Session thread → window: updates are queued; this message says "look".
 pub const WM_UPDATE: u32 = WM_APP + 1;
 /// Session thread → window: the session thread is over, close.
@@ -166,12 +168,12 @@ pub fn create(elevated: bool) -> Result<HWND> {
         };
         let code = child(w!("STATIC"), "", WINDOW_STYLE(0x01 /* SS_CENTER */), 16, 8, 328, 38, 0)?;
         SendMessageW(code, WM_SETFONT, Some(WPARAM(big_font().0 as usize)), Some(LPARAM(1)));
-        let status = child(w!("STATIC"), "Connecting to the server…", WINDOW_STYLE(0x01), 16, 50, 328, 32, 0)?;
+        let status = child(w!("STATIC"), tr(lang(), T::Connecting), WINDOW_STYLE(0x01), 16, 50, 328, 32, 0)?;
         let btn = WINDOW_STYLE(BS_PUSHBUTTON as u32);
-        let restart = if elevated { None } else { Some(child(w!("BUTTON"), "Restart as administrator", btn, 16, 88, 180, 30, ID_RESTART)?) };
-        let report = child(w!("BUTTON"), "Report", btn, 204, 88, 64, 30, ID_REPORT)?;
+        let restart = if elevated { None } else { Some(child(w!("BUTTON"), tr(lang(), T::RestartAdmin), btn, 16, 88, 180, 30, ID_RESTART)?) };
+        let report = child(w!("BUTTON"), tr(lang(), T::Report), btn, 204, 88, 64, 30, ID_REPORT)?;
         let _ = ShowWindow(report, SW_HIDE);
-        child(w!("BUTTON"), "Stop", btn, 276, 88, 68, 30, ID_STOP)?;
+        child(w!("BUTTON"), tr(lang(), T::Stop), btn, 276, 88, 68, 30, ID_STOP)?;
         PARTS.with(|p| *p.borrow_mut() = Parts { code, status, restart, report });
         Ok(hwnd)
     }
@@ -188,7 +190,7 @@ pub fn show_code(code: &SessionCode) {
     PARTS.with(|p| {
         let p = p.borrow();
         set_text(p.code, &code.to_string());
-        set_text(p.status, "Tell this code to the person helping you.");
+        set_text(p.status, tr(lang(), T::TellCode));
         unsafe {
             let _ = ShowWindow(p.report, SW_HIDE);
         }
@@ -200,7 +202,7 @@ pub fn show_banner(login: &str) {
     PARTS.with(|p| {
         let p = p.borrow();
         set_text(p.code, "");
-        set_text(p.status, &format!("@{login} is viewing your screen"));
+        set_text(p.status, &viewing(lang(), &login));
         unsafe {
             let _ = ShowWindow(p.report, SW_SHOW);
         }

@@ -15,17 +15,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, w};
 
-/// "new account (3 days old)", "account 5 months old", "account 3 years old".
-pub fn age_text(days: u32) -> String {
-    let plural = |n: u32, unit: &str| if n == 1 { format!("1 {unit}") } else { format!("{n} {unit}s") };
-    if days < 30 {
-        format!("new account ({} old)", plural(days, "day"))
-    } else if days < 365 {
-        format!("account {} old", plural(days / 30, "month"))
-    } else {
-        format!("account {} old", plural(days / 365, "year"))
-    }
-}
+use crate::text::{T, age_text, lang, tr};
 
 const AVATAR: u32 = 64;
 
@@ -181,13 +171,13 @@ pub fn show(profile: &Profile, on_choice: impl Fn(Choice) + 'static) -> Result<(
         };
         let none = WINDOW_STYLE(0);
         child(w!("STATIC"), &who, none, 96, 16, 288, 18, 0)?;
-        child(w!("STATIC"), &age_text(profile.account_age_days), none, 96, 36, 288, 18, 0)?;
-        child(w!("STATIC"), "wants to see and control this computer.", none, 96, 56, 288, 18, 0)?;
-        child(w!("STATIC"), "Don't allow people you don't know.", none, 16, 100, 368, 18, 0)?;
+        child(w!("STATIC"), &age_text(lang(), profile.account_age_days), none, 96, 36, 288, 18, 0)?;
+        child(w!("STATIC"), tr(lang(), T::WantsControl), none, 96, 56, 288, 18, 0)?;
+        child(w!("STATIC"), tr(lang(), T::DontAllow), none, 16, 100, 368, 18, 0)?;
         let btn = WINDOW_STYLE(BS_PUSHBUTTON as u32);
-        child(w!("BUTTON"), "Allow", btn, 16, 140, 110, 32, ID_ALLOW)?;
-        let deny = child(w!("BUTTON"), "Deny", WINDOW_STYLE(BS_DEFPUSHBUTTON as u32), 145, 140, 110, 32, ID_DENY)?;
-        child(w!("BUTTON"), "Report", btn, 274, 140, 110, 32, ID_REPORT)?;
+        child(w!("BUTTON"), tr(lang(), T::Allow), btn, 16, 140, 110, 32, ID_ALLOW)?;
+        let deny = child(w!("BUTTON"), tr(lang(), T::Deny), WINDOW_STYLE(BS_DEFPUSHBUTTON as u32), 145, 140, 110, 32, ID_DENY)?;
+        child(w!("BUTTON"), tr(lang(), T::Report), btn, 274, 140, 110, 32, ID_REPORT)?;
         let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(deny));
         let _ = SetForegroundWindow(hwnd);
         OPEN.with(|o| *o.borrow_mut() = Some((hwnd, bmp)));
@@ -210,16 +200,6 @@ pub fn close() {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn age_text_buckets() {
-        assert_eq!(age_text(3), "new account (3 days old)");
-        assert_eq!(age_text(1), "new account (1 day old)");
-        assert_eq!(age_text(150), "account 5 months old");
-        assert_eq!(age_text(40), "account 1 month old");
-        assert_eq!(age_text(1100), "account 3 years old");
-        assert_eq!(age_text(400), "account 1 year old");
-    }
 
     const PNG_1X1: &[u8] = &[
         0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01,

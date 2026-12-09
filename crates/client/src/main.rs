@@ -109,9 +109,10 @@ fn main() {
     featherdesk_platform::windows::attach_parent_console();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     if let Err(e) = run() {
-        eprintln!("featherdesk-client: {e:#}");
         if needs_box(&e) {
-            featherdesk_platform::windows::error_box(&format!("{e:#}"));
+            featherdesk_platform::windows::startup_error("featherdesk-client", &format!("{e:#}"));
+        } else {
+            eprintln!("featherdesk-client: {e:#}");
         }
         std::process::exit(1);
     }
@@ -135,9 +136,9 @@ fn parse_args() -> Result<Args> {
             other => bail!("unknown argument: {other}\n{USAGE}"),
         }
     }
-    let no_server = || text::tr(text::lang(), text::T::NoServer);
-    let server = builtin::pick(server, builtin::SERVER).with_context(no_server)?;
-    let fingerprint = builtin::pick(fingerprint, builtin::SERVER_FINGERPRINT).with_context(no_server)?;
+    let (server, fingerprint) = builtin::pick_pair(server, fingerprint, (builtin::SERVER, builtin::SERVER_FINGERPRINT))
+        .map_err(anyhow::Error::msg)?
+        .with_context(|| text::tr(text::lang(), text::T::NoServer))?;
     anyhow::ensure!(builtin::valid_address(&server), "bad server address: {server} (expected host:port)");
     let fingerprint = fingerprint.parse().context("bad --server-fingerprint")?;
     Ok(Args { server, fingerprint, force_tcp })

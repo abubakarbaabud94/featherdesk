@@ -202,7 +202,7 @@ pub fn show_banner(login: &str) {
     PARTS.with(|p| {
         let p = p.borrow();
         set_text(p.code, "");
-        set_text(p.status, &viewing(lang(), &login));
+        set_text(p.status, &viewing(lang(), login));
         unsafe {
             let _ = ShowWindow(p.report, SW_SHOW);
         }

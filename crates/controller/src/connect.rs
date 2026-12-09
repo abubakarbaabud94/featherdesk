@@ -23,6 +23,8 @@ pub enum Outcome {
     NoSuchCode,
     Busy,
     Gone(GoneReason),
+    /// The server would not pass the request on (a limit, or a blocked account).
+    Refused(String),
 }
 
 /// This controller's local candidate: the address it reaches the server
@@ -91,6 +93,7 @@ pub async fn run(link: &SignalLink, code: SessionCode) -> Result<Outcome> {
             Signal::Denied => return Ok(Outcome::Denied),
             Signal::NoSuchCode => return Ok(Outcome::NoSuchCode),
             Signal::Busy => return Ok(Outcome::Busy),
+            Signal::Refused { reason } => return Ok(Outcome::Refused(reason)),
             Signal::Gone {
                 reason: GoneReason::WrongCode,
             } => return Ok(Outcome::WrongCode),
@@ -309,6 +312,41 @@ mod tests {
         }
         // Keep the link open until the test ends.
         let _ = link.recv().await;
+    }
+
+    #[tokio::test]
+    async fn refused_connect_is_an_outcome() {
+        use featherdesk_server::config::Limits;
+        use featherdesk_server::rendezvous::serve_limited;
+        let id = Identity::generate();
+        let listener = SignalListener::bind("127.0.0.1:0".parse().unwrap(), &id).unwrap();
+        let (addr, sfp) = (listener.local_addr(), id.fingerprint());
+        let limits = Limits {
+            requests_per_day: 0,
+            ..Limits::default()
+        };
+        tokio::spawn(serve_limited(
+            listener,
+            Arc::new(FakeGitHub),
+            Arc::new(Mutex::new(Store::open_in_memory().unwrap())),
+            None,
+            Tunnels::default(),
+            limits,
+        ));
+        let ctl = connect_signal(addr, sfp).await.unwrap();
+        ctl.send(&Signal::StartLogin).await.unwrap();
+        assert!(matches!(recv(&ctl).await, Signal::LoginCode { .. }));
+        assert!(matches!(recv(&ctl).await, Signal::LoggedIn { .. }));
+        let cli = connect_signal(addr, sfp).await.unwrap();
+        cli.send(&Signal::Register).await.unwrap();
+        let Signal::Registered { id } = recv(&cli).await else {
+            panic!("expected Registered")
+        };
+        let out = run(&ctl, SessionCode { id, secret: SECRET }).await.unwrap();
+        let Outcome::Refused(reason) = out else {
+            panic!("expected Refused, got {out:?}")
+        };
+        assert!(reason.contains("limit of 0"), "{reason}");
     }
 
     #[tokio::test]

@@ -4,10 +4,10 @@ use std::cell::RefCell;
 
 use anyhow::{Context, Result};
 use featherdesk_proto::Profile;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, COLOR_WINDOW, CreateDIBSection, DEFAULT_GUI_FONT, DIB_RGB_COLORS, DeleteObject,
-    GetDC, GetStockObject, HBITMAP, HBRUSH, ReleaseDC,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, COLOR_WINDOW, CreateDIBSection, DIB_RGB_COLORS, DeleteObject, GetDC, HBITMAP,
+    HBRUSH, ReleaseDC,
 };
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
@@ -15,7 +15,15 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, w};
 
+use crate::dpi;
 use crate::text::{T, age_text, lang, tr};
+
+/// The layout at 100 % scaling: text lines beside the picture, the wide
+/// warning line, and the three buttons.
+const CLIENT: (i32, i32) = (400, 190);
+const TEXT_W: i32 = 288;
+const WIDE_W: i32 = 368;
+const BUTTON_W: i32 = 110;
 
 const AVATAR: u32 = 64;
 
@@ -120,9 +128,8 @@ pub fn show(profile: &Profile, on_choice: impl Fn(Choice) + 'static) -> Result<(
         };
         RegisterClassW(&wc);
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-        let mut r = RECT { left: 0, top: 0, right: 400, bottom: 190 };
-        let _ = AdjustWindowRect(&mut r, style, false);
-        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        let dpi = dpi::system();
+        let (w, h) = dpi::window_size(CLIENT.0, CLIENT.1, style, WS_EX_TOPMOST | WS_EX_DLGMODALFRAME, dpi);
         let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_DLGMODALFRAME,
@@ -139,8 +146,9 @@ pub fn show(profile: &Profile, on_choice: impl Fn(Choice) + 'static) -> Result<(
             None,
         )
         .context("CreateWindowExW failed")?;
-        let font = GetStockObject(DEFAULT_GUI_FONT);
-        let child = |class: PCWSTR, text: &str, style: WINDOW_STYLE, x, y, w, h, id: usize| {
+        let font = dpi::text();
+        let child = |class: PCWSTR, text: &str, style: WINDOW_STYLE, r: [i32; 4], id: usize| {
+            let [x, y, w, h] = dpi::rect(r, dpi);
             let c = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 class,
@@ -161,7 +169,7 @@ pub fn show(profile: &Profile, on_choice: impl Fn(Choice) + 'static) -> Result<(
             c
         };
         let bmp = decode_avatar(&profile.avatar_png);
-        let pic = child(w!("STATIC"), "", WINDOW_STYLE(0x0E /* SS_BITMAP */), 16, 16, AVATAR as i32, AVATAR as i32, 0)?;
+        let pic = child(w!("STATIC"), "", WINDOW_STYLE(0x0E /* SS_BITMAP */), [16, 16, AVATAR as i32, AVATAR as i32], 0)?;
         if let Some(b) = bmp {
             SendMessageW(pic, STM_SETIMAGE, Some(WPARAM(IMAGE_BITMAP.0 as usize)), Some(LPARAM(b.0 as isize)));
         }
@@ -170,14 +178,14 @@ pub fn show(profile: &Profile, on_choice: impl Fn(Choice) + 'static) -> Result<(
             _ => format!("@{}", profile.login),
         };
         let none = WINDOW_STYLE(0);
-        child(w!("STATIC"), &who, none, 96, 16, 288, 18, 0)?;
-        child(w!("STATIC"), &age_text(lang(), profile.account_age_days), none, 96, 36, 288, 18, 0)?;
-        child(w!("STATIC"), tr(lang(), T::WantsControl), none, 96, 56, 288, 18, 0)?;
-        child(w!("STATIC"), tr(lang(), T::DontAllow), none, 16, 100, 368, 18, 0)?;
+        child(w!("STATIC"), &who, none, [96, 16, TEXT_W, 18], 0)?;
+        child(w!("STATIC"), &age_text(lang(), profile.account_age_days), none, [96, 36, TEXT_W, 18], 0)?;
+        child(w!("STATIC"), tr(lang(), T::WantsControl), none, [96, 56, TEXT_W, 18], 0)?;
+        child(w!("STATIC"), tr(lang(), T::DontAllow), none, [16, 100, WIDE_W, 18], 0)?;
         let btn = WINDOW_STYLE(BS_PUSHBUTTON as u32);
-        child(w!("BUTTON"), tr(lang(), T::Allow), btn, 16, 140, 110, 32, ID_ALLOW)?;
-        let deny = child(w!("BUTTON"), tr(lang(), T::Deny), WINDOW_STYLE(BS_DEFPUSHBUTTON as u32), 145, 140, 110, 32, ID_DENY)?;
-        child(w!("BUTTON"), tr(lang(), T::Report), btn, 274, 140, 110, 32, ID_REPORT)?;
+        child(w!("BUTTON"), tr(lang(), T::Allow), btn, [16, 140, BUTTON_W, 32], ID_ALLOW)?;
+        let deny = child(w!("BUTTON"), tr(lang(), T::Deny), WINDOW_STYLE(BS_DEFPUSHBUTTON as u32), [145, 140, BUTTON_W, 32], ID_DENY)?;
+        child(w!("BUTTON"), tr(lang(), T::Report), btn, [274, 140, BUTTON_W, 32], ID_REPORT)?;
         let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(deny));
         let _ = SetForegroundWindow(hwnd);
         OPEN.with(|o| *o.borrow_mut() = Some((hwnd, bmp)));
@@ -220,5 +228,30 @@ mod tests {
     fn decode_avatar_rejects_garbage() {
         assert!(decode_avatar(b"not a png").is_none());
         assert!(decode_avatar(&[]).is_none());
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+    use crate::dpi::{fits_button, fits_lines, SCALES};
+    use crate::text::Lang;
+
+    #[test]
+    fn texts_fit_at_every_scale() {
+        for dpi in SCALES {
+            for lang in [Lang::En, Lang::Id] {
+                let line = |s: &str, w| assert!(fits_lines(s, w, 1, dpi), "{s:?} at {dpi} dpi");
+                line("@a-rather-long-login (A Rather Long Name)", TEXT_W);
+                for days in [5, 200, 800] {
+                    line(&age_text(lang, days), TEXT_W);
+                }
+                line(tr(lang, T::WantsControl), TEXT_W);
+                line(tr(lang, T::DontAllow), WIDE_W);
+                for t in [T::Allow, T::Deny, T::Report] {
+                    assert!(fits_button(tr(lang, t), BUTTON_W, dpi), "{t:?} {lang:?} at {dpi}");
+                }
+            }
+        }
     }
 }

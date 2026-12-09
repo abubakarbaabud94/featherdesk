@@ -7,6 +7,7 @@
 //! The window thread shows the code, the request and the banner; the server
 //! link and the session run on their own thread.
 
+mod dpi;
 mod elevate;
 mod input;
 mod notice;

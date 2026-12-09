@@ -34,7 +34,7 @@ On a Linux VPS (Debian or Ubuntu shown):
 ```sh
 sudo apt install build-essential curl
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-git clone <the featherdesk repository URL> featherdesk
+git clone https://github.com/abubakarbaabud94/featherdesk
 cd featherdesk
 cargo build --release -p featherdesk-server
 ```

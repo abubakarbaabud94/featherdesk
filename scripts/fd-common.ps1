@@ -42,6 +42,7 @@ identity_file = "$dir/server.pem"
 database = "$dir/server.db"
 github_client_id = "unused-with-fake-github"
 relay_listen = "127.0.0.1:$FdRelayPort"
+tcp_fallback = true
 "@ | Set-Content -Path $toml -Encoding ascii
   Remove-Item "$Log\server.db" -ErrorAction SilentlyContinue
   $p = Start-Process "$Repo\target\fake-github\release\featherdesk-server.exe" -ArgumentList "--config", $toml `
@@ -54,10 +55,12 @@ relay_listen = "127.0.0.1:$FdRelayPort"
   throw "the server printed no fingerprint (see $Log\server.err)"
 }
 
-# Starts a client; its log (with the code lines) goes to $Log\$Name.err.
-function Start-FdClient([string]$Repo, [string]$Log, [string]$Fp, [string]$Name = "client") {
+# Starts a client (with any $Extra arguments, e.g. "--force-tcp"); its log
+# (with the code lines) goes to $Log\$Name.err.
+function Start-FdClient([string]$Repo, [string]$Log, [string]$Fp, [string]$Name = "client", [string[]]$Extra = @()) {
   $env:RUST_LOG = "featherdesk_client=debug,info"
-  Start-Process "$Repo\target\release\featherdesk-client.exe" -ArgumentList "--server", "127.0.0.1:$FdPort", "--server-fingerprint", $Fp `
+  $argv = @("--server", "127.0.0.1:$FdPort", "--server-fingerprint", $Fp) + $Extra
+  Start-Process "$Repo\target\release\featherdesk-client.exe" -ArgumentList $argv `
     -RedirectStandardOutput "$Log\$Name.out" -RedirectStandardError "$Log\$Name.err" -PassThru -NoNewWindow
 }
 

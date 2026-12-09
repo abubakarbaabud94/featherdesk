@@ -6,7 +6,17 @@
 .\scripts\e2e-session.ps1   # 8 checks, PASS/FAIL each
 .\scripts\e2e-input.ps1     # "hi" typed and Shift released, now through the server
 .\scripts\e2e-relay.ps1     # Plan 4: a session through the server's UDP relay (4 checks)
+.\scripts\e2e-tcp.ps1       # Plan 5: sessions through the server's TCP relay (8 checks)
 ```
+
+`e2e-tcp.ps1` runs two rounds: A with both apps on `--force-tcp` (as when UDP is
+blocked on both sides), B with only the controller on `--force-tcp` (the server bridges
+the client's UDP relay end and the controller's TCP end). Each round checks:
+
+1. the controller logs `connected through the TCP relay`;
+2. the session runs (`remote screen`);
+3. the server logs `session @fake-helper → <id>: … tcp relay, <x> MB` with x > 0;
+4. the client shows a new code afterwards.
 
 `e2e-relay.ps1` runs the controller with `--force-relay` and checks:
 
@@ -62,6 +72,20 @@ Plan 4, 2026-12-08, same PC and method (server with the relay bound; the session
 | `featherdesk-client` | in a relayed session | 85.8 MB | 90 MB |
 | `featherdesk` | start window, signed in | 2.4 MB | 15 MB |
 | `featherdesk` | in a relayed session | 71.4 MB | 80 MB |
+
+Plan 5, 2026-12-09, same PC and method (server with `tcp_fallback = true`; both apps
+with `--force-tcp`, so the session is 1728×1080 through the TCP relay, 15 s):
+
+| Process | State | Measured | Limit |
+|---|---|---|---|
+| `featherdesk-server` | idle, relay and TCP bound | 1.3 MB | 15 MB |
+| `featherdesk-server` | relaying a TCP session (17.9 MB in 36 s) | 1.6–1.8 MB | — |
+| `featherdesk-client` | code shown, over TCP | 2.2 MB | 10 MB |
+| `featherdesk-client` | in a TCP-relayed session | 85.1 MB | 90 MB |
+| `featherdesk` | in a TCP-relayed session | 73.9 MB | 80 MB |
+
+Plan 5 exe sizes: `featherdesk-client.exe` 2,478 KB, `featherdesk.exe` 2,281 KB,
+`featherdesk-server.exe` 5,222 KB (real GitHub; 4,092 KB built with `fake-github`).
 
 Plan 4 exe sizes: `featherdesk-client.exe` 2,382 KB, `featherdesk.exe` 2,188 KB,
 `featherdesk-server.exe` (fake-github) 3,993 KB.

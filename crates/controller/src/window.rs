@@ -190,6 +190,7 @@ pub fn create(title: &str, width: i32, height: i32) -> Result<HWND> {
             None,
         )
         .context("CreateWindowExW failed")?;
+        featherdesk_platform::windows::set_app_icon(hwnd);
         let menu = GetSystemMenu(hwnd, false);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, MF_STRING | MF_UNCHECKED, IDM_PASSTHROUGH as usize, w!("Send Win key and Alt+Tab"));

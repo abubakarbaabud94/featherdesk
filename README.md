@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo-256.png" width="128" height="128" alt="featherdesk logo: a white feather on a blue-to-teal tile"></p>
+
 # featherdesk
 
 A featherweight, open-source, attended remote desktop for Windows, written in Rust.
@@ -123,4 +125,5 @@ together: give both or neither.
 Tests: `cargo test --workspace --features featherdesk-server/fake-github`. The
 end-to-end scripts in `scripts\` run everything on one PC (`docs/dev/session-test.md`).
 
-Licensed under either of MIT or Apache-2.0, at your option.
+Licensed under either of MIT or Apache-2.0, at your option. The logo (`assets/logo.svg`)
+is original artwork under the same licenses.

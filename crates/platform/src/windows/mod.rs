@@ -57,6 +57,37 @@ pub fn startup_error(app: &str, text: &str) {
     }
 }
 
+/// The exe's icon, resource 1 (`assets/featherdesk.rc`), at `size` pixels.
+fn app_icon(size: i32) -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{HICON, IMAGE_ICON, LR_SHARED, LoadImageW};
+    unsafe {
+        let instance = GetModuleHandleW(None).ok()?;
+        let h = LoadImageW(Some(instance.into()), windows::core::PCWSTR(1 as _), IMAGE_ICON, size, size, LR_SHARED).ok()?;
+        Some(HICON(h.0))
+    }
+}
+
+/// Whether this exe has the featherdesk icon built in.
+pub fn has_app_icon() -> bool {
+    app_icon(32).is_some()
+}
+
+/// Gives `hwnd` the exe's icon in its title bar and on the taskbar.
+pub fn set_app_icon(hwnd: windows::Win32::Foundation::HWND) {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, ICON_BIG, ICON_SMALL, SM_CXICON, SM_CXSMICON, SendMessageW, WM_SETICON,
+    };
+    unsafe {
+        for (kind, metric) in [(ICON_BIG, SM_CXICON), (ICON_SMALL, SM_CXSMICON)] {
+            if let Some(icon) = app_icon(GetSystemMetrics(metric)) {
+                SendMessageW(hwnd, WM_SETICON, Some(WPARAM(kind as usize)), Some(LPARAM(icon.0 as isize)));
+            }
+        }
+    }
+}
+
 /// A warning message box with no owner window, for errors at start-up.
 pub fn error_box(text: &str) {
     use windows::Win32::UI::WindowsAndMessaging::{MB_ICONWARNING, MB_OK, MessageBoxW};

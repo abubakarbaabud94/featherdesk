@@ -130,6 +130,7 @@ pub fn create(elevated: bool) -> Result<HWND> {
             None,
         )
         .context("CreateWindowExW failed")?;
+        featherdesk_platform::windows::set_app_icon(hwnd);
         let font = dpi::text();
         let child = |class: PCWSTR, text: &str, style: WINDOW_STYLE, r: [i32; 4], id: usize| {
             let [x, y, w, h] = dpi::rect(r, dpi);

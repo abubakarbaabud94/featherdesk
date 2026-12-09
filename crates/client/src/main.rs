@@ -836,6 +836,11 @@ mod fix_tests {
     }
 
     #[test]
+    fn the_exe_carries_the_logo() {
+        assert!(featherdesk_platform::windows::has_app_icon());
+    }
+
+    #[test]
     fn an_error_the_window_showed_gets_no_second_box() {
         assert!(needs_box(&anyhow::anyhow!("bad --server-fingerprint")));
         assert!(!needs_box(&anyhow::anyhow!("capture stopped").context(Shown)));

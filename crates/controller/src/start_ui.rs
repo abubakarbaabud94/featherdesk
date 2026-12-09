@@ -169,6 +169,7 @@ pub fn create() -> Result<HWND> {
             None,
         )
         .context("CreateWindowExW failed")?;
+        featherdesk_platform::windows::set_app_icon(hwnd);
         let font = GetStockObject(DEFAULT_GUI_FONT);
         let child = |ex: WINDOW_EX_STYLE,
                      class: PCWSTR,

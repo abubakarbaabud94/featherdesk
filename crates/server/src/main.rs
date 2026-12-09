@@ -1,10 +1,12 @@
-//! `featherdesk-server --config <file>`
+//! `featherdesk-server --config <file>` serves; with an admin command after
+//! it (see `admin::USAGE`), it works on the database and exits.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
 use featherdesk_net::{Identity, SignalListener};
+use featherdesk_server::admin;
 use featherdesk_server::config::Config;
 use featherdesk_server::github::GitHub;
 use featherdesk_server::relay::Relay;
@@ -15,25 +17,33 @@ use featherdesk_server::store::Store;
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     if let Err(e) = run() {
+        if e.downcast_ref::<admin::UsageError>().is_some() {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
         eprintln!("featherdesk-server: {e:#}");
         std::process::exit(1);
     }
 }
 
-fn parse_args() -> Result<String> {
+/// The config file, and an admin command (empty to serve).
+fn parse_args() -> Result<(String, Vec<String>)> {
     let mut config = None;
+    let mut command = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--config" => config = Some(args.next().context("--config needs a file")?),
             "-h" | "--help" => {
-                println!("usage: featherdesk-server --config <file.toml>   (see docs/dev/server.example.toml)");
+                println!("usage: featherdesk-server --config <file.toml>   (see docs/dev/server.example.toml)
+{}", admin::USAGE);
                 std::process::exit(0);
             }
-            other => bail!("unknown argument: {other}"),
+            _ if a.starts_with('-') => bail!("unknown argument: {a}"),
+            _ => command.push(a),
         }
     }
-    config.context("missing --config <file.toml>")
+    Ok((config.context("missing --config <file.toml>")?, command))
 }
 
 /// Loads the server identity, creating it on first start.
@@ -49,9 +59,13 @@ fn load_identity(path: &Path) -> Result<Identity> {
 }
 
 fn run() -> Result<()> {
-    let path = parse_args()?;
+    let (path, command) = parse_args()?;
     let text = std::fs::read_to_string(&path).with_context(|| format!("cannot read {path}"))?;
     let cfg = Config::from_toml(&text).with_context(|| format!("bad config {path}"))?;
+    if !command.is_empty() {
+        let store = Store::open(&cfg.database).with_context(|| format!("cannot open {}", cfg.database.display()))?;
+        return admin::run(&store, &command, &mut std::io::stdout());
+    }
     let id = load_identity(&cfg.identity_file)?;
     let store = Arc::new(Mutex::new(Store::open(&cfg.database).with_context(|| format!("cannot open {}", cfg.database.display()))?));
     let gh = github(&cfg)?;

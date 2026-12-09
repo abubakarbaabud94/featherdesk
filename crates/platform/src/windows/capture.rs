@@ -112,29 +112,50 @@ pub struct MonitorDesc {
     pub primary: bool,
 }
 
-/// The monitors `DxgiCapturer::new(dev, i)` can open, in the same order.
-pub fn list_monitors(dev: &D3DDevice) -> Result<Vec<MonitorDesc>, PlatformError> {
+/// Indices of the outputs that are part of the desktop, given whether each is.
+fn attached(on_desktop: &[bool]) -> Vec<u32> {
+    on_desktop.iter().enumerate().filter(|(_, on)| **on).map(|(i, _)| i as u32).collect()
+}
+
+/// The device's outputs that show part of the desktop: monitor `i` of
+/// `list_monitors` and `DxgiCapturer::new` is the `i`-th of these.
+fn desktop_outputs(dev: &D3DDevice) -> Result<Vec<windows::Win32::Graphics::Dxgi::IDXGIOutput>, PlatformError> {
     unsafe {
         let adapter = dev.device.cast::<IDXGIDevice>()?.GetAdapter()?;
-        let mut list = Vec::new();
+        let mut all = Vec::new();
         // EnumOutputs fails with DXGI_ERROR_NOT_FOUND past the last one.
-        while let Ok(output) = adapter.EnumOutputs(list.len() as u32) {
-            let d = output.GetDesc()?.DesktopCoordinates;
-            list.push(MonitorDesc {
-                width: (d.right - d.left) as u32,
-                height: (d.bottom - d.top) as u32,
-                primary: d.left == 0 && d.top == 0,
-            });
+        while let Ok(output) = adapter.EnumOutputs(all.len() as u32) {
+            all.push(output);
         }
-        Ok(list)
+        let on: Vec<bool> = all.iter().map(|o| o.GetDesc().is_ok_and(|d| d.AttachedToDesktop.as_bool())).collect();
+        Ok(attached(&on).into_iter().map(|i| all[i as usize].clone()).collect())
     }
+}
+
+/// The monitors `DxgiCapturer::new(dev, i)` can open, in the same order.
+/// Only those of the capture device's graphics card.
+pub fn list_monitors(dev: &D3DDevice) -> Result<Vec<MonitorDesc>, PlatformError> {
+    let mut list = Vec::new();
+    for output in desktop_outputs(dev)? {
+        let d = unsafe { output.GetDesc()? }.DesktopCoordinates;
+        list.push(MonitorDesc {
+            width: (d.right - d.left) as u32,
+            height: (d.bottom - d.top) as u32,
+            // Windows puts the main display at the desktop's origin.
+            primary: d.left == 0 && d.top == 0,
+        });
+    }
+    Ok(list)
 }
 
 impl State {
     fn new(dev: &D3DDevice, monitor: u32) -> Result<State, PlatformError> {
         unsafe {
-            let dxgi: IDXGIDevice = dev.device.cast()?;
-            let output: IDXGIOutput1 = dxgi.GetAdapter()?.EnumOutputs(monitor)?.cast()?;
+            let output: IDXGIOutput1 = desktop_outputs(dev)?
+                .into_iter()
+                .nth(monitor as usize)
+                .ok_or_else(|| PlatformError::Os(format!("no monitor {}", monitor + 1)))?
+                .cast()?;
             let d = output.GetDesc()?.DesktopCoordinates;
             let rect = Rect { left: d.left, top: d.top, right: d.right, bottom: d.bottom };
             let dup = output.DuplicateOutput(&dev.device)?;
@@ -219,6 +240,13 @@ impl Capturer for DxgiCapturer {
 #[cfg(test)]
 mod retry_tests {
     use super::retry_monitor;
+
+    #[test]
+    fn only_outputs_on_the_desktop_are_monitors() {
+        // A laptop panel switched off ("second screen only") is still an output.
+        assert_eq!(super::attached(&[false, true, true]), vec![1, 2]);
+        assert_eq!(super::attached(&[]), Vec::<u32>::new());
+    }
 
     #[test]
     fn unplugged_monitor_falls_back_to_the_first() {

@@ -10,7 +10,7 @@ mod input;
 mod integrity;
 mod vp;
 
-pub use capture::DxgiCapturer;
+pub use capture::{DxgiCapturer, MonitorDesc, list_monitors};
 pub use decoder::{MfDecoder, read_nv12_luma_mean};
 pub use encoder::{EncoderKind, MfEncoder, solid_nv12};
 pub use device::{D3DDevice, GpuFrame};

@@ -19,15 +19,15 @@ mod text;
 mod ui;
 
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use featherdesk_net::{Fingerprint, Peer, Session, SignalLink};
-use featherdesk_platform::windows::{D3DDevice, DxgiCapturer, Injector, MfEncoder, set_dpi_aware};
+use featherdesk_platform::windows::{D3DDevice, DxgiCapturer, Injector, MfEncoder, list_monitors, set_dpi_aware};
 use featherdesk_platform::{Capturer, Rect};
-use featherdesk_proto::{Message, Signal};
+use featherdesk_proto::{Message, MonitorInfo, Signal};
 use notice::BlockNotice;
 use pipeline::{Pipeline, PipelineOut};
 use rate::RateControl;
@@ -45,6 +45,29 @@ const ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Where the captured monitor is on the virtual desktop; written by the
 /// capture thread whenever the screen is (re)opened.
 type MonitorRect = Arc<Mutex<Option<Rect>>>;
+
+/// The client's monitors and the index shown, as sent to the controller.
+type MonitorList = (Vec<MonitorInfo>, u8);
+
+/// At most this many monitors are offered to the controller.
+pub const MAX_MONITORS: usize = 8;
+
+/// `Wants::monitor` when no other monitor was asked for.
+const NO_MONITOR_CHANGE: u32 = u32::MAX;
+
+/// What the controller asked of the capture thread.
+struct Wants {
+    /// A keyframe.
+    key: AtomicBool,
+    /// Another monitor (`NO_MONITOR_CHANGE` if none).
+    monitor: AtomicU32,
+}
+
+impl Default for Wants {
+    fn default() -> Wants {
+        Wants { key: AtomicBool::new(false), monitor: AtomicU32::new(NO_MONITOR_CHANGE) }
+    }
+}
 
 /// Window thread → session thread.
 enum UiCommand {
@@ -488,17 +511,18 @@ async fn share(
     ui.update(Update::Banner(a.controller.login.clone()));
 
     let stop = Arc::new(AtomicBool::new(false));
-    let want_key = Arc::new(AtomicBool::new(false));
+    let wants = Arc::new(Wants::default());
+    let (list_tx, mut monitors) = tokio::sync::watch::channel::<MonitorList>((Vec::new(), 0));
     // Capacity 2: a slow link drops frames here instead of queueing them.
     let (tx, mut rx) = mpsc::channel::<PipelineOut>(2);
     let monitor: MonitorRect = Arc::new(Mutex::new(None));
     let capture = {
-        let (stop, want_key, monitor) = (stop.clone(), want_key.clone(), monitor.clone());
-        std::thread::spawn(move || capture_loop(tx, stop, want_key, monitor))
+        let (stop, wants, monitor) = (stop.clone(), wants.clone(), monitor.clone());
+        std::thread::spawn(move || capture_loop(tx, stop, wants, list_tx, monitor))
     };
 
     let mut injector = Injector::new();
-    let result = stream(session, &mut rx, &want_key, &monitor, &mut injector, cmds).await;
+    let result = stream(session, &mut rx, &wants, &mut monitors, &monitor, &mut injector, cmds).await;
     // Whatever ended the session, nothing the controller held stays down.
     input::finish(&mut injector);
     stop.store(true, Ordering::SeqCst);
@@ -536,14 +560,36 @@ fn gone(e: featherdesk_net::NetError) -> End {
 async fn stream(
     session: &Session,
     rx: &mut mpsc::Receiver<PipelineOut>,
-    want_key: &AtomicBool,
+    wants: &Wants,
+    monitors: &mut tokio::sync::watch::Receiver<MonitorList>,
     monitor: &MonitorRect,
     injector: &mut Injector,
     cmds: &mut mpsc::UnboundedReceiver<UiCommand>,
 ) -> Result<End> {
     let mut notice = BlockNotice::new(BLOCK_NOTICE_EVERY);
+    // The list the controller knows (it may pick an index of it).
+    let mut known: MonitorList = monitors.borrow_and_update().clone();
+    if !known.0.is_empty() {
+        let (list, current) = known.clone();
+        if let Err(e) = session.send(&Message::Monitors { list, current }).await {
+            return Ok(gone(e));
+        }
+    }
+    let mut list_open = true;
     loop {
         tokio::select! {
+            changed = monitors.changed(), if list_open => {
+                if changed.is_err() {
+                    // The capture thread ended; `rx` reports why.
+                    list_open = false;
+                    continue;
+                }
+                known = monitors.borrow_and_update().clone();
+                let (list, current) = known.clone();
+                if let Err(e) = session.send(&Message::Monitors { list, current }).await {
+                    return Ok(gone(e));
+                }
+            }
             out = rx.recv() => {
                 let sent = match out {
                     Some(PipelineOut::Config(s)) => session.send(&Message::VideoConfig { width: s.width, height: s.height }).await,
@@ -556,7 +602,15 @@ async fn stream(
             }
             msg = session.recv() => match msg {
                 Err(e) => return Ok(gone(e)),
-                Ok(Some(Message::RequestKeyframe)) => want_key.store(true, Ordering::SeqCst),
+                Ok(Some(Message::RequestKeyframe)) => wants.key.store(true, Ordering::SeqCst),
+                Ok(Some(Message::SelectMonitor { index })) => {
+                    if usize::from(index) < known.0.len() {
+                        log::info!("controller asked for monitor {}", index + 1);
+                        wants.monitor.store(u32::from(index), Ordering::SeqCst);
+                    } else {
+                        log::debug!("controller asked for monitor {}, which is not in the list", index + 1);
+                    }
+                }
                 Ok(Some(Message::Input(ev))) => {
                     let m = *monitor.lock().unwrap();
                     if let Some(reply) = input::apply(injector, &ev, m, &mut notice, Instant::now()) {
@@ -587,27 +641,61 @@ async fn stream(
     }
 }
 
+/// The monitors of `device`, cut to `MAX_MONITORS`, with `current` marked.
+fn monitor_list(device: &D3DDevice, current: u32) -> MonitorList {
+    let list = list_monitors(device).unwrap_or_else(|e| {
+        log::warn!("cannot list the monitors: {e}");
+        Vec::new()
+    });
+    let list = list.into_iter().take(MAX_MONITORS).map(|m| MonitorInfo { width: m.width, height: m.height, primary: m.primary });
+    (list.collect(), current as u8)
+}
+
+/// Capture of monitor `index` and an encoder for its size.
+fn open_pipeline(device: &D3DDevice, index: u32, bps: u32, allow_hw: bool) -> Result<Pipeline<DxgiCapturer, MfEncoder>> {
+    let capturer = DxgiCapturer::new(device, index).context("cannot capture the screen")?;
+    let encoder = MfEncoder::new(device, capturer.size(), bps, allow_hw)?;
+    log::info!("capturing monitor {} at {:?} with {:?} encoder", index + 1, capturer.size(), encoder.kind());
+    Ok(Pipeline::new(capturer, encoder))
+}
+
 /// Runs on its own thread: COM, D3D and Media Foundation objects live here.
 fn capture_loop(
     tx: mpsc::Sender<PipelineOut>,
     stop: Arc<AtomicBool>,
-    want_key: Arc<AtomicBool>,
+    wants: Arc<Wants>,
+    list_tx: tokio::sync::watch::Sender<MonitorList>,
     monitor: MonitorRect,
 ) -> Result<()> {
     let allow_hw = std::env::var_os("FEATHERDESK_NO_HW").is_none();
     let device = D3DDevice::new()?;
-    let capturer = DxgiCapturer::new(&device, 0).context("cannot capture the screen")?;
+    let mut current = 0u32;
+    let _ = list_tx.send(monitor_list(&device, current));
     let mut rate = RateControl::new(rate::MAX_BPS);
-    let encoder = MfEncoder::new(&device, capturer.size(), rate::MAX_BPS, allow_hw)?;
-    log::info!("capturing {:?} with {:?} encoder", capturer.size(), encoder.kind());
-    let mut pipeline = Pipeline::new(capturer, encoder);
+    let mut pipeline = open_pipeline(&device, current, rate::MAX_BPS, allow_hw)?;
     let start = Instant::now();
     let mut next_tick = Instant::now();
     // Frames sent and dropped (send queue full) in the current second.
     let (mut sent, mut dropped, mut second) = (0u32, 0u32, Instant::now());
 
     while !stop.load(Ordering::SeqCst) {
-        if want_key.swap(false, Ordering::SeqCst) {
+        let want = wants.monitor.swap(NO_MONITOR_CHANGE, Ordering::SeqCst);
+        if want != NO_MONITOR_CHANGE && want != current {
+            // The old pipeline goes first: two hardware encoders at once cost ~45 MB more.
+            drop(pipeline);
+            pipeline = match open_pipeline(&device, want, rate.bps(), allow_hw) {
+                Ok(p) => {
+                    current = want;
+                    p
+                }
+                Err(e) => {
+                    log::warn!("could not open monitor {}: {e:#}", want + 1);
+                    open_pipeline(&device, current, rate.bps(), allow_hw)?
+                }
+            };
+            let _ = list_tx.send(monitor_list(&device, current));
+        }
+        if wants.key.swap(false, Ordering::SeqCst) {
             pipeline.request_keyframe();
         }
         let wait = next_tick.saturating_duration_since(Instant::now()).as_millis().max(1) as u32;
@@ -682,17 +770,81 @@ mod stream_tests {
                 }
             }
         });
-        let (want_key, monitor) = (AtomicBool::new(false), Arc::new(Mutex::new(None)));
+        let (wants, monitor) = (Wants::default(), Arc::new(Mutex::new(None)));
+        let (_list_tx, mut monitors) = tokio::sync::watch::channel::<MonitorList>((Vec::new(), 0));
         let mut injector = Injector::new();
         let (_cmd_tx, mut cmds) = mpsc::unbounded_channel();
         let end = tokio::time::timeout(
             Duration::from_secs(10),
-            stream(&session, &mut rx, &want_key, &monitor, &mut injector, &mut cmds),
+            stream(&session, &mut rx, &wants, &mut monitors, &monitor, &mut injector, &mut cmds),
         )
         .await
         .expect("stream did not end");
         assert!(matches!(end, Ok(End::Done)), "got {:?}", end.map(|_| ()));
         feeder.abort();
         let _ = controller.await;
+    }
+
+    fn two_monitors() -> MonitorList {
+        let m = |width, height, primary| MonitorInfo { width, height, primary };
+        (vec![m(1920, 1080, true), m(1280, 1024, false)], 0)
+    }
+
+    /// Runs `stream` against a controller that sends `script`, then a
+    /// keyframe request, then Bye once the keyframe request arrived. Returns
+    /// the first control message the controller got, and the wants.
+    async fn run_with(script: Vec<Message>) -> (Message, Wants) {
+        let id = Identity::generate();
+        let listener = Listener::bind("127.0.0.1:0".parse().unwrap(), &id).unwrap();
+        let (addr, fp) = (listener.local_addr(), id.fingerprint());
+        let controller = tokio::spawn(async move {
+            let s = connect(addr, fp).await.unwrap();
+            let first = s.recv().await.unwrap().expect("a message");
+            for m in script {
+                s.send(&m).await.unwrap();
+            }
+            s.send(&Message::RequestKeyframe).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let _ = s.send(&Message::Bye { reason: "controller closed".into() }).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            s.close("bye");
+            first
+        });
+        let session = listener.accept().await.unwrap();
+        let (_tx, mut rx) = mpsc::channel::<PipelineOut>(2);
+        let (_list_tx, mut monitors) = tokio::sync::watch::channel(two_monitors());
+        let wants = Wants::default();
+        let monitor = Arc::new(Mutex::new(None));
+        let mut injector = Injector::new();
+        let (_cmd_tx, mut cmds) = mpsc::unbounded_channel();
+        let end = tokio::time::timeout(
+            Duration::from_secs(10),
+            stream(&session, &mut rx, &wants, &mut monitors, &monitor, &mut injector, &mut cmds),
+        )
+        .await
+        .expect("stream did not end");
+        assert!(matches!(end, Ok(End::Done)), "got {:?}", end.map(|_| ()));
+        (controller.await.unwrap(), wants)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn monitor_list_sent_at_start() {
+        let (first, _) = run_with(vec![]).await;
+        let (list, current) = two_monitors();
+        assert_eq!(first, Message::Monitors { list, current });
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn select_monitor_reaches_capture() {
+        let (_, wants) = run_with(vec![Message::SelectMonitor { index: 1 }]).await;
+        assert_eq!(wants.monitor.load(Ordering::SeqCst), 1);
+        assert!(wants.key.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn select_out_of_range_is_ignored() {
+        let (_, wants) = run_with(vec![Message::SelectMonitor { index: 5 }]).await;
+        assert_eq!(wants.monitor.load(Ordering::SeqCst), NO_MONITOR_CHANGE);
+        assert!(wants.key.load(Ordering::SeqCst), "the session went on");
     }
 }

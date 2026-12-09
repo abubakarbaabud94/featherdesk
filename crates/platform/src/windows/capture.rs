@@ -86,6 +86,33 @@ impl DxgiCapturer {
     }
 }
 
+/// One monitor, as `list_monitors` sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorDesc {
+    pub width: u32,
+    pub height: u32,
+    /// The main display: its desktop area starts at (0, 0).
+    pub primary: bool,
+}
+
+/// The monitors `DxgiCapturer::new(dev, i)` can open, in the same order.
+pub fn list_monitors(dev: &D3DDevice) -> Result<Vec<MonitorDesc>, PlatformError> {
+    unsafe {
+        let adapter = dev.device.cast::<IDXGIDevice>()?.GetAdapter()?;
+        let mut list = Vec::new();
+        // EnumOutputs fails with DXGI_ERROR_NOT_FOUND past the last one.
+        while let Ok(output) = adapter.EnumOutputs(list.len() as u32) {
+            let d = output.GetDesc()?.DesktopCoordinates;
+            list.push(MonitorDesc {
+                width: (d.right - d.left) as u32,
+                height: (d.bottom - d.top) as u32,
+                primary: d.left == 0 && d.top == 0,
+            });
+        }
+        Ok(list)
+    }
+}
+
 impl State {
     fn new(dev: &D3DDevice, monitor: u32) -> Result<State, PlatformError> {
         unsafe {

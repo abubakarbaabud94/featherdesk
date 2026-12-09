@@ -25,6 +25,11 @@ impl RateControl {
     /// bitrate when it changes. 10 % or more dropped cuts the rate to 70 %;
     /// five seconds of frames with no drop raise it by 10 %. A still screen
     /// (nothing sent) says nothing about the link.
+    /// The bitrate now, in bits per second.
+    pub fn bps(&self) -> u32 {
+        self.bps
+    }
+
     pub fn on_second(&mut self, sent: u32, dropped: u32) -> Option<u32> {
         let new = if dropped > 0 && dropped * 10 >= sent + dropped {
             self.clean = 0;

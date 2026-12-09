@@ -33,6 +33,17 @@ pub const TUNNEL_WAIT: Duration = Duration::from_secs(5);
 const OUT_QUEUE: usize = 64;
 /// Datagrams received and not yet taken by the endpoint.
 const IN_QUEUE: usize = 64;
+/// A tunnel's TCP send buffer. Uncapped, the kernel lets it grow to
+/// megabytes on a slow path, and video would lag by seconds before a
+/// datagram is ever dropped; this keeps it to a fraction of a second.
+const SEND_BUFFER: usize = 128 * 1024;
+
+/// Caps `tcp`'s send buffer at `SEND_BUFFER` (best effort).
+fn cap_send_buffer(tcp: &TcpStream) {
+    if let Err(e) = socket2::SockRef::from(tcp).set_send_buffer_size(SEND_BUFFER) {
+        log::debug!("tunnel: cannot cap the send buffer: {e}");
+    }
+}
 
 trait Io: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Io for T {}
@@ -115,6 +126,7 @@ impl TunnelAcceptor {
     /// TLS handshake and the first frame, within `TUNNEL_WAIT`.
     pub async fn accept(&self, tcp: TcpStream) -> Result<(TunnelOpen, TunnelRead, TunnelWrite), NetError> {
         let _ = tcp.set_nodelay(true);
+        cap_send_buffer(&tcp);
         let done = async {
             let tls = self.tls.accept(tcp).await.map_err(other)?;
             if tls.get_ref().1.alpn_protocol() != Some(TCP_ALPN) {
@@ -138,6 +150,7 @@ pub async fn tunnel_connect(server: SocketAddr, fp: Fingerprint, open: TunnelOpe
 pub(crate) async fn connect(server: SocketAddr, fp: Fingerprint, open: TunnelOpen) -> Result<(TunnelRead, TunnelWrite, SocketAddr), NetError> {
     let tcp = TcpStream::connect(server).await.map_err(other)?;
     let _ = tcp.set_nodelay(true);
+    cap_send_buffer(&tcp);
     let local = tcp.local_addr().map_err(other)?;
     let verifier = Arc::new(verify::PinnedVerifier::new(fp, provider()));
     let mismatched = verifier.mismatched.clone();
@@ -278,6 +291,16 @@ impl AsyncUdpSocket for TunnelSocket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn send_buffer_is_capped() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+        cap_send_buffer(&tcp);
+        let n = socket2::SockRef::from(&tcp).send_buffer_size().unwrap();
+        // Linux reports twice what was set.
+        assert!((SEND_BUFFER..=2 * SEND_BUFFER).contains(&n), "{n}");
+    }
     use std::future::poll_fn;
     use std::time::Instant;
 

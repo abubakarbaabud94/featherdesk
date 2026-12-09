@@ -52,7 +52,9 @@ screen", with **Stop** and **Report**.
 - **Two networks need a server both can reach** (a VPS, or a PC with UDP ports 47100
   and 47101 and TCP port 47100 forwarded; see `docs/dev/nat-test.md`). On a network
   that blocks UDP, everything goes through the server over TCP: it works, but with
-  more delay than a direct path. IPv4 only for now.
+  more delay than a direct path. A network that lets UDP reach the server's signal
+  port but blocks the relay's UDP port is not detected yet: the client stays on UDP,
+  and the session fails when no direct path works. IPv4 only for now.
 - **Administrator windows:** Windows does not let a normal program type into or click
   elevated windows (Task Manager, installers). The controller's title then says
   "input blocked". The client user can press **Restart as administrator** and approve

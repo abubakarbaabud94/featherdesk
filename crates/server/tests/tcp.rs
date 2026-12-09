@@ -189,3 +189,42 @@ async fn relay_tunnel_without_relay_is_closed() {
     let got = tokio::time::timeout(Duration::from_secs(2), r.recv()).await.expect("closed within 2 s");
     assert!(matches!(got, Ok(None) | Err(_)));
 }
+
+/// A relay end whose app stops reading (a saturated downlink) must still get
+/// what that app sends through to the other side.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_reader_does_not_block_its_sends() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let relay = Relay::bind(any_local()).await.unwrap();
+    let s = start(Some(relay)).await;
+    let r = s.relay.as_ref().unwrap();
+    let al = r.allocate();
+    let relay_addr = r.local_addr();
+
+    let udp = std::net::UdpSocket::bind(any_local()).unwrap();
+    udp.send_to(&featherdesk_proto::bind_packet(&al.client), relay_addr).unwrap();
+    // The controller's tunnel: it sends, but never reads.
+    let (_never_read, mut w) = tunnel_connect(s.addr, s.fp, TunnelOpen::Relay { token: al.controller }).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // The client floods video towards the controller until the test ends.
+    let stop = Arc::new(AtomicBool::new(false));
+    let flood = {
+        let (udp, stop) = (udp.try_clone().unwrap(), stop.clone());
+        std::thread::spawn(move || {
+            let d = [7u8; 1200];
+            while !stop.load(Ordering::Relaxed) {
+                let _ = udp.send_to(&d, relay_addr);
+            }
+        })
+    };
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    w.send(b"input").await.unwrap();
+    udp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut buf = [0u8; 2048];
+    let got = udp.recv_from(&mut buf).map(|(n, _)| buf[..n].to_vec());
+    stop.store(true, Ordering::Relaxed);
+    flood.join().unwrap();
+    assert_eq!(got.ok().as_deref(), Some(&b"input"[..]));
+}

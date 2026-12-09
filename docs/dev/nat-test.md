@@ -55,6 +55,12 @@ New-NetFirewallRule -DisplayName "featherdesk UDP block (test)" -Direction Outbo
    around. The picture may get softer (the client logs `bitrate <n> kbps` as it steps
    down) but does not fall further and further behind.
 
+Known gap: the client falls back to TCP only when its *signal* link cannot use
+UDP. If its network passes UDP to the signal port but blocks the relay's UDP port,
+the client stays on UDP and a session that needs the relay fails ("cannot reach the
+other computer, even through the server"). Put the relay on a port such networks
+allow, or block UDP for the client entirely, as above.
+
 Remove the rule afterwards:
 
 ```powershell

@@ -417,6 +417,7 @@ dependencies = [
  "featherdesk-proto",
  "log",
  "pem 3.0.6",
+ "postcard",
  "quinn",
  "rcgen",
  "ring",
@@ -426,6 +427,7 @@ dependencies = [
  "spake2",
  "thiserror",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

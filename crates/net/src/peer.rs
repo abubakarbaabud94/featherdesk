@@ -6,18 +6,19 @@
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
 
-use featherdesk_proto::{Message, PUNCH, bind_packet};
+use featherdesk_proto::{Message, PUNCH, TunnelOpen, bind_packet};
 use tokio::task::JoinSet;
 
 use crate::{
-    ALPN, AUTH_WAIT, Fingerprint, Identity, LISTENER_CLOSED, NetError, SIGNAL_ALPN, Secret, Session, SignalLink, client_connect, other,
-    server_config, session,
+    ALPN, AUTH_WAIT, Fingerprint, Identity, LISTENER_CLOSED, NetError, SIGNAL_ALPN, Secret, Session, SignalLink, UDP_WAIT, client_connect,
+    other, server_config, session, tunnel, unspecified_for,
 };
 
 #[derive(Clone)]
 pub struct Peer {
     endpoint: quinn::Endpoint,
-    raw: Arc<UdpSocket>,
+    /// The UDP socket for raw sends; `None` on a TCP tunnel.
+    raw: Option<Arc<UdpSocket>>,
 }
 
 impl Peer {
@@ -26,7 +27,53 @@ impl Peer {
         let socket = UdpSocket::bind(addr).map_err(other)?;
         let raw = socket.try_clone().map_err(other)?;
         let endpoint = quinn::Endpoint::new(quinn::EndpointConfig::default(), None, socket, Arc::new(quinn::TokioRuntime)).map_err(other)?;
-        Ok(Peer { endpoint, raw: Arc::new(raw) })
+        Ok(Peer { endpoint, raw: Some(Arc::new(raw)) })
+    }
+
+    /// A peer whose datagrams go through a TCP/TLS tunnel to `server`
+    /// (pinned to `fp`), opened for `open`. Every datagram goes to the
+    /// server, whatever address it is sent to.
+    pub async fn tunnel(server: SocketAddr, fp: Fingerprint, open: TunnelOpen) -> Result<Peer, NetError> {
+        let (r, w, local) = tokio::time::timeout(crate::TUNNEL_WAIT, tunnel::connect(server, fp, open)).await.map_err(|_| NetError::Timeout)??;
+        let (socket, ended) = tunnel::TunnelSocket::spawn(r, w, local, server);
+        let endpoint = quinn::Endpoint::new_with_abstract_socket(quinn::EndpointConfig::default(), None, socket, Arc::new(quinn::TokioRuntime))
+            .map_err(other)?;
+        // Nothing can arrive any more: end the connections now rather than
+        // after the idle timeout. (Dropping the endpoint also ends the tunnel.)
+        let closing = endpoint.clone();
+        tokio::spawn(async move {
+            let _ = ended.await;
+            closing.close(0u32.into(), b"tunnel closed");
+        });
+        Ok(Peer { endpoint, raw: None })
+    }
+
+    /// A signal link to the server: over UDP if it answers within
+    /// `UDP_WAIT`, otherwise through a TCP tunnel to the same address.
+    /// `force_tcp` skips UDP.
+    pub async fn reach(server: SocketAddr, fp: Fingerprint, force_tcp: bool) -> Result<(Peer, SignalLink), NetError> {
+        if !force_tcp {
+            let udp = async {
+                let peer = Peer::bind(unspecified_for(server))?;
+                let link = peer.signal(server, fp).await?;
+                Ok::<_, NetError>((peer, link))
+            };
+            match tokio::time::timeout(UDP_WAIT, udp).await {
+                Ok(Ok(r)) => return Ok(r),
+                // The wrong server answered: TCP reaches the same one.
+                Ok(Err(NetError::FingerprintMismatch)) => return Err(NetError::FingerprintMismatch),
+                Ok(Err(e)) => log::info!("server not reachable over UDP ({e}), trying TCP"),
+                Err(_) => log::info!("server not reachable over UDP, trying TCP"),
+            }
+        }
+        let peer = Peer::tunnel(server, fp, TunnelOpen::Signal).await?;
+        let link = peer.signal(server, fp).await?;
+        Ok((peer, link))
+    }
+
+    /// Runs through a TCP tunnel: no punching, no UDP relay.
+    pub fn is_tunnel(&self) -> bool {
+        self.raw.is_none()
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -49,7 +96,9 @@ impl Peer {
     /// The signal link to the server whose certificate has fingerprint `fp`.
     pub async fn signal(&self, server: SocketAddr, fp: Fingerprint) -> Result<SignalLink, NetError> {
         let conn = client_connect(&self.endpoint, server, fp, SIGNAL_ALPN).await?;
-        SignalLink::open(self.endpoint.clone(), conn).await
+        let mut link = SignalLink::open(self.endpoint.clone(), conn).await?;
+        link.tunnel = self.is_tunnel();
+        Ok(link)
     }
 
     /// A session with the client at `addr` whose certificate has fingerprint `fp`.
@@ -88,16 +137,19 @@ impl Peer {
         }
     }
 
-    /// One punch datagram to each address; errors are ignored.
+    /// One punch datagram to each address; errors are ignored. Nothing on a tunnel.
     pub fn punch(&self, to: &[SocketAddr]) {
+        let Some(raw) = &self.raw else { return };
         for a in to {
-            let _ = self.raw.send_to(&PUNCH, a);
+            let _ = raw.send_to(&PUNCH, a);
         }
     }
 
-    /// One relay bind packet; errors are ignored.
+    /// One relay bind packet; errors are ignored. Nothing on a tunnel.
     pub fn relay_bind(&self, relay: SocketAddr, token: &[u8; 16]) {
-        let _ = self.raw.send_to(&bind_packet(token), relay);
+        if let Some(raw) = &self.raw {
+            let _ = raw.send_to(&bind_packet(token), relay);
+        }
     }
 }
 

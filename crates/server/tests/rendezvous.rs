@@ -483,3 +483,52 @@ async fn requests_are_logged() {
     assert_eq!(outcomes, ["allowed", "wrong code", "denied"]);
     assert_eq!(rows[0].path.as_deref(), Some("direct"));
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn pending_requests_count_toward_the_limit() {
+    let s = start_limited(Limits { requests_per_day: 1, ..Limits::default() }, None);
+    // A first request, still waiting for its client.
+    let (_cli, _ctl, _req) = confirmed(&s, vec![]).await;
+    // A second link of the same account asks another client.
+    let (cli2, id2) = client(&s).await;
+    let ctl2 = controller(&s).await;
+    let (pake, msg) = ControllerPake::start(&SessionCode { id: id2, secret: SECRET });
+    ctl2.send(&Signal::Connect { id: id2, pake: msg, addrs: vec![] }).await.unwrap();
+    let Signal::Refused { reason } = recv(&ctl2).await else { panic!("expected Refused") };
+    assert!(reason.contains("limit of 1"), "{reason}");
+    assert!(tokio::time::timeout(Duration::from_millis(500), cli2.recv()).await.is_err(), "the client heard something");
+    drop(pake);
+}
+
+async fn allow(s: &Server) -> (SignalLink, SignalLink, Option<featherdesk_proto::RelayTicket>) {
+    let (cli, ctl, req) = confirmed(s, vec![]).await;
+    cli.send(&Signal::Answer { req, allow: true, addrs: vec![] }).await.unwrap();
+    let Signal::Allowed { relay, .. } = recv(&ctl).await else { panic!("expected Allowed") };
+    (cli, ctl, relay)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn running_relayed_session_counts_toward_relay_minutes() {
+    let relay = Relay::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let s = start_limited(Limits { relay_minutes_per_day: 1, ..Limits::default() }, Some(relay));
+    let (_c, _k, _) = confirmed(&s, vec![]).await; // logs the fake user in
+    let fid = fake_id(&s);
+    let now = featherdesk_server::store::now();
+    s.store.lock().unwrap().log_request(fid, now, &Ended::Allowed { secs: 59, path: SessionPath::Relay, bytes: 1 }).unwrap();
+    let (_c1, _k1, first) = allow(&s).await;
+    assert!(first.is_some(), "59 s used: a relay is still offered");
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let (_c2, _k2, second) = allow(&s).await;
+    assert!(second.is_none(), "59 s logged + 1 s running: no relay left");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn relayed_sessions_at_once_are_capped() {
+    let relay = Relay::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let s = start_limited(Limits::default(), Some(relay));
+    let (_c1, _k1, a) = allow(&s).await;
+    let (_c2, _k2, b) = allow(&s).await;
+    let (_c3, _k3, c) = allow(&s).await;
+    assert!(a.is_some() && b.is_some(), "two relayed sessions at once are fine");
+    assert!(c.is_none(), "a third relayed session at once gets no relay");
+}

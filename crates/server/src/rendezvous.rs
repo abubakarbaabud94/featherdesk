@@ -75,6 +75,9 @@ const ALLOWED: Ended = Ended::Allowed { secs: 0, path: SessionPath::Direct, byte
 /// One day, for the per-account limits.
 const DAY_SECS: i64 = 86_400;
 
+/// Relayed sessions one account may have running at once.
+const RELAYED_AT_ONCE: usize = 2;
+
 /// Candidates worth sending: IPv4 only (Plan 4), no duplicates, at most
 /// `MAX_CANDIDATES`, always including `seen` (the address the server saw;
 /// `None` for an app on a TCP tunnel, which has no UDP address).
@@ -121,16 +124,18 @@ impl Registry {
         Registry { inner: Arc::default(), next_req: Arc::new(AtomicU64::new(1)), store, relay, tunnels, limits }
     }
 
-    /// Why `github_id` may not send a request now, if it may not. A store
-    /// error lets the request through (and is logged).
-    fn refusal(&self, github_id: u64) -> Option<String> {
+    /// Why `github_id` may not send a request now, if it may not. Its
+    /// requests still open count as well as the logged ones. A store error
+    /// lets the request through (and is logged). Called with `inner` held.
+    fn refusal(&self, inner: &Inner, github_id: u64) -> Option<String> {
+        let open = inner.requests.values().filter(|r| r.github_id == github_id).count() as u32;
         let s = self.store.lock().unwrap();
         let check = || -> anyhow::Result<Option<String>> {
             if s.is_blocked(github_id)? {
                 return Ok(Some(login::BLOCKED.into()));
             }
             let n = self.limits.requests_per_day;
-            if s.requests_since(github_id, crate::store::now() - DAY_SECS)? >= n {
+            if s.requests_since(github_id, crate::store::now() - DAY_SECS)? + open >= n {
                 return Ok(Some(format!("you have reached this server's limit of {n} requests in 24 hours; try again later")));
             }
             Ok(None)
@@ -141,11 +146,22 @@ impl Registry {
         })
     }
 
-    /// Whether `github_id` has relay minutes left today (true on a store error).
-    fn relay_left(&self, github_id: u64) -> bool {
+    /// Whether `github_id` may have one more relayed session now: fewer than
+    /// `RELAYED_AT_ONCE` running, and relay minutes left today, counting the
+    /// running ones (true on a store error). Called with `inner` held.
+    fn relay_left(&self, inner: &Inner, github_id: u64) -> bool {
+        let running: Vec<u64> = inner
+            .requests
+            .values()
+            .filter(|r| r.github_id == github_id && r.alloc.is_some())
+            .map(|r| r.allowed_at.map_or(0, |at| at.elapsed().as_secs()))
+            .collect();
+        if running.len() >= RELAYED_AT_ONCE {
+            return false;
+        }
         let used = self.store.lock().unwrap().relay_secs_since(github_id, crate::store::now() - DAY_SECS);
         match used {
-            Ok(secs) => secs < u64::from(self.limits.relay_minutes_per_day) * 60,
+            Ok(secs) => secs + running.iter().sum::<u64>() < u64::from(self.limits.relay_minutes_per_day) * 60,
             Err(e) => {
                 log::warn!("reading the relay use of {github_id}: {e:#}");
                 true
@@ -260,9 +276,8 @@ impl Registry {
                 let addrs = candidates(addrs, client_addr);
                 let (github_id, login) = (inner.requests[&req].github_id, inner.requests[&req].login.clone());
                 let relay = match &self.relay {
-                    Some(relay) if !self.relay_left(github_id) => {
-                        log::info!("@{login} has used its relay minutes for today; no relay for this session");
-                        let _ = relay;
+                    Some(_) if !self.relay_left(&inner, github_id) => {
+                        log::info!("@{login} has used its relay minutes for today, or has {RELAYED_AT_ONCE} relayed sessions running; no relay for this session");
                         None
                     }
                     other => other.as_ref(),
@@ -308,13 +323,14 @@ impl Registry {
         profile: &Profile,
         client_ip_of: impl Fn(u32) -> Option<IpAddr>,
     ) -> Option<u64> {
-        // Store before `inner`, released first: the lock order elsewhere is inner → store.
-        if let Some(reason) = self.refusal(profile.github_id) {
+        let mut inner = self.inner.lock().unwrap();
+        // Checked and the request added under one `inner` lock, so parallel
+        // links of one account cannot all slip under the limit.
+        if let Some(reason) = self.refusal(&inner, profile.github_id) {
             log::info!("controller @{} → {id}: refused: {reason}", profile.login);
             let _ = ctl.send(Signal::Refused { reason });
             return None;
         }
-        let mut inner = self.inner.lock().unwrap();
         let Some(client) = inner.clients.get_mut(&id) else {
             let _ = ctl.send(Signal::NoSuchCode);
             return None;

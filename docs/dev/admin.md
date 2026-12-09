@@ -38,7 +38,11 @@ In a `[limits]` table of the config; every key is optional:
 | `max_tunnels` | 1000 | open TCP tunnels in all |
 | `log_retention_days` | 90 | days the log and the reports are kept |
 
-"24 hours" and "an hour" are rolling windows. A refused controller is told why, for
+"24 hours" and "an hour" are rolling windows. Requests still waiting for an answer
+count toward `requests_per_day`. The relay budget is checked when a session is
+allowed, counting the minutes of the account's relayed sessions still running; an
+account may also have at most 2 relayed sessions running at once. A session that was
+given the relay keeps it until it ends, even past the budget. A refused controller is told why, for
 example "you have reached this server's limit of 50 requests in 24 hours; try again
 later". The person being helped never sees a refused request.
 

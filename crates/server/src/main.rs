@@ -68,7 +68,7 @@ fn run() -> Result<()> {
             }
             None => None,
         };
-        let tunnels = Tunnels::default();
+        let tunnels = Tunnels::with_caps(cfg.limits.tunnels_per_ip, cfg.limits.max_tunnels);
         if cfg.tcp_fallback {
             let front = TcpFront::bind(cfg.listen, &id, listener.local_addr(), relay.clone(), tunnels.clone())
                 .await

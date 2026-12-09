@@ -15,23 +15,79 @@ use tokio::sync::mpsc;
 
 use crate::relay::Relay;
 
-/// Which signal links come through a tunnel: the local address the signal
-/// endpoint sees for each, and the app's real TCP address.
-#[derive(Clone, Default)]
-pub struct Tunnels(Arc<Mutex<HashMap<SocketAddr, SocketAddr>>>);
+/// The TCP tunnels: which signal links come through one (the local address
+/// the signal endpoint sees for each, and the app's real TCP address), and
+/// how many are open per IP and in total.
+#[derive(Clone)]
+pub struct Tunnels(Arc<TunnelState>);
+
+struct TunnelState {
+    pipes: Mutex<HashMap<SocketAddr, SocketAddr>>,
+    open: Mutex<OpenCount>,
+    per_ip: usize,
+    total: usize,
+}
+
+#[derive(Default)]
+struct OpenCount {
+    by_ip: HashMap<IpAddr, usize>,
+    total: usize,
+}
+
+impl Default for Tunnels {
+    fn default() -> Tunnels {
+        Tunnels::with_caps(32, 1000)
+    }
+}
+
+/// One open tunnel's place under the caps; freed on drop.
+struct Slot {
+    tunnels: Tunnels,
+    ip: IpAddr,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut open = self.tunnels.0.open.lock().unwrap();
+        open.total -= 1;
+        if let Some(n) = open.by_ip.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                open.by_ip.remove(&self.ip);
+            }
+        }
+    }
+}
 
 impl Tunnels {
+    /// At most `per_ip` open tunnels from one IP and `total` in all.
+    pub fn with_caps(per_ip: usize, total: usize) -> Tunnels {
+        Tunnels(Arc::new(TunnelState { pipes: Mutex::default(), open: Mutex::default(), per_ip, total }))
+    }
+
     /// The app's real address, if `seen` is one of our tunnel pipes.
     pub fn real(&self, seen: SocketAddr) -> Option<SocketAddr> {
-        self.0.lock().unwrap().get(&seen).copied()
+        self.0.pipes.lock().unwrap().get(&seen).copied()
     }
 
     fn insert(&self, pipe: SocketAddr, real: SocketAddr) {
-        self.0.lock().unwrap().insert(pipe, real);
+        self.0.pipes.lock().unwrap().insert(pipe, real);
     }
 
     fn remove(&self, pipe: SocketAddr) {
-        self.0.lock().unwrap().remove(&pipe);
+        self.0.pipes.lock().unwrap().remove(&pipe);
+    }
+
+    /// A place for one more tunnel from `ip`, if the caps allow it.
+    fn admit(&self, ip: IpAddr) -> Option<Slot> {
+        let mut open = self.0.open.lock().unwrap();
+        let from_ip = open.by_ip.get(&ip).copied().unwrap_or(0);
+        if open.total >= self.0.total || from_ip >= self.0.per_ip {
+            return None;
+        }
+        open.total += 1;
+        *open.by_ip.entry(ip).or_default() += 1;
+        Some(Slot { tunnels: self.clone(), ip })
     }
 }
 
@@ -56,8 +112,16 @@ impl TcpFront {
                         continue;
                     }
                 };
+                let Some(slot) = tunnels.admit(from.ip()) else {
+                    log::debug!("tcp {from}: over the tunnel cap, closed");
+                    drop(stream);
+                    continue;
+                };
                 let (acceptor, relay, tunnels) = (acceptor.clone(), relay.clone(), tunnels.clone());
-                tokio::spawn(serve(stream, from, acceptor, signal, relay, tunnels));
+                tokio::spawn(async move {
+                    serve(stream, from, acceptor, signal, relay, tunnels).await;
+                    drop(slot);
+                });
             }
         });
         Ok(TcpFront { addr })
@@ -108,7 +172,7 @@ async fn signal_pipe(mut r: TunnelRead, w: TunnelWrite, from: SocketAddr, signal
     let idle = Duration::from_secs(TUNNEL_IDLE_SECS);
     let deadline = tokio::time::sleep(idle);
     tokio::pin!(deadline);
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = vec![0u8; PIPE_BUF];
     let (out, writer) = spawn_writer(w, from);
     loop {
         tokio::select! {
@@ -158,6 +222,9 @@ async fn relay_pipe(mut r: TunnelRead, w: TunnelWrite, mut end: crate::relay::Re
     }
     writer.abort();
 }
+
+/// A signal pipe's receive buffer: QUIC datagrams stay below 1500 bytes.
+const PIPE_BUF: usize = 2048;
 
 /// Datagrams waiting for a tunnel's writer; more are dropped, as on a full
 /// UDP path.

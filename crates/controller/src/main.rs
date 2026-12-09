@@ -23,12 +23,15 @@ use connect::Outcome;
 use featherdesk_net::{Fingerprint, Peer, Session};
 use featherdesk_platform::windows::{D3DDevice, GpuFrame, MfDecoder, Renderer, set_dpi_aware};
 use featherdesk_platform::{Decoder, Size};
-use featherdesk_proto::{GoneReason, InputEvent, Message, MouseButton, SessionCode, VideoFrame};
+use featherdesk_proto::{GoneReason, InputEvent, Message, MonitorInfo, MouseButton, SessionCode, VideoFrame};
 use gate::{FrameGate, GateDecision};
 use login::TokenFile;
 use start_ui::{StartEvent, StartHandle, StartUpdate};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use window::{Event, SendHwnd, TIMER_TITLE, WM_BLOCKED, WM_ENDED, WM_FRAMES};
+use window::{Event, SendHwnd, TIMER_TITLE, WM_BLOCKED, WM_ENDED, WM_FRAMES, WM_MONITORS};
+
+/// The client's latest monitor list, from the network thread to the window.
+static MONITORS: Mutex<Option<(Vec<MonitorInfo>, u8)>> = Mutex::new(None);
 
 /// How often to ask again for a keyframe while waiting for one.
 const KEYFRAME_RETRY: Duration = Duration::from_millis(500);
@@ -41,6 +44,7 @@ const RESTARTING: &str = "<restarting as administrator>";
 enum Command {
     RequestKeyframe,
     Input(InputEvent),
+    SelectMonitor(u8),
     Close,
 }
 
@@ -223,6 +227,14 @@ fn run() -> Result<()> {
         Event::TogglePassthrough => {
             hook::set_enabled(!hook::enabled());
             window::set_passthrough_checked(hwnd, hook::enabled());
+        }
+        Event::Monitors => {
+            if let Some((list, current)) = MONITORS.lock().unwrap().take() {
+                window::set_monitor_items(hwnd, &window::monitor_items(&list, current));
+            }
+        }
+        Event::SelectMonitor(i) => {
+            let _ = ui.cmd_tx.send(Command::SelectMonitor(i));
         }
         Event::InputBlocked => {
             window::set_title(hwnd, &format!("{title} — input blocked: an administrator window is in front"));
@@ -444,6 +456,11 @@ async fn network(
                 Ok(Some(Message::VideoConfig { width, height })) => log::info!("remote screen {width}x{height}"),
                 Ok(Some(Message::Bye { reason })) => return Some(format!("the other side closed the session ({reason})")),
                 Ok(Some(Message::InputBlocked)) => window::post(hwnd, WM_BLOCKED),
+                Ok(Some(Message::Monitors { list, current })) => {
+                    log::info!("the other side has {} monitor(s), showing {}", list.len(), u32::from(current) + 1);
+                    *MONITORS.lock().unwrap() = Some((list, current));
+                    window::post(hwnd, WM_MONITORS);
+                }
                 Ok(Some(Message::RestartingElevated)) => return Some(RESTARTING.into()),
                 Ok(Some(other)) => log::debug!("ignoring {other:?}"),
                 Ok(None) => return Some("the other side closed the session".into()),
@@ -457,6 +474,11 @@ async fn network(
                 }
                 Some(Command::Input(ev)) => {
                     if let Err(e) = session.send(&Message::Input(ev)).await {
+                        return Some(e.to_string());
+                    }
+                }
+                Some(Command::SelectMonitor(index)) => {
+                    if let Err(e) = session.send(&Message::SelectMonitor { index }).await {
                         return Some(e.to_string());
                     }
                 }

@@ -244,7 +244,7 @@ pub fn monitor_items(list: &[MonitorInfo], current: u8) -> Vec<(u32, String, boo
 /// The monitor a window-menu command picks, if it is a monitor item.
 pub fn monitor_of(cmd: u32) -> Option<u8> {
     let n = cmd.checked_sub(IDM_MONITOR_BASE)?;
-    (n % 0x10 == 0 && n / 0x10 < MAX_MONITORS).then(|| (n / 0x10) as u8)
+    (n % 0x10 == 0 && n / 0x10 < MAX_MONITORS).then_some((n / 0x10) as u8)
 }
 
 /// Replaces the monitor entries of the window menu with `items`.

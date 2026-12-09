@@ -92,3 +92,19 @@ fn reconfigure_changes_size() {
     assert!(out.keyframe);
     assert_eq!(sps_size(&out.data), (640, 360));
 }
+
+#[test]
+fn set_bitrate_keeps_encoding() {
+    let dev = D3DDevice::new().unwrap();
+    let mut enc = MfEncoder::new(&dev, HD, 4_000_000, true).unwrap();
+    first_output(&mut enc, &dev, HD, 10, false);
+    enc.set_bitrate(1_000_000).unwrap();
+    let frame = solid_nv12(&dev, HD, 90, 128, 128).unwrap();
+    let mut outputs = 0;
+    for i in 10..40u64 {
+        if enc.encode(&frame, i * 33_333, false).unwrap().is_some() {
+            outputs += 1;
+        }
+    }
+    assert!(outputs >= 1, "no output after set_bitrate");
+}

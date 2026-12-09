@@ -3,6 +3,11 @@
 //! every datagram from one bound address goes, unchanged, to the other. The
 //! relay never answers a datagram, so it cannot reflect or amplify traffic.
 //! It sees only QUIC ciphertext.
+//!
+//! A side may instead be a TCP tunnel (`attach`), for an app whose UDP is
+//! blocked: datagrams then go to and from the tunnel, and the two kinds of
+//! end are bridged. A full tunnel queue drops datagrams, as a full UDP path
+//! would.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -13,9 +18,12 @@ use std::time::{Duration, Instant};
 use featherdesk_proto::parse_bind;
 use ring::rand::{SecureRandom, SystemRandom};
 use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
 
 /// An allocation with no datagram for this long is removed.
 pub const RELAY_IDLE: Duration = Duration::from_secs(30);
+/// Datagrams queued towards one TCP end; more are dropped.
+pub const TCP_END_QUEUE: usize = 64;
 
 /// One session's place on the relay: a token for each side.
 #[derive(Debug, Clone, Copy)]
@@ -32,6 +40,8 @@ pub struct Usage {
     pub bytes: u64,
     /// Both sides bound and at least one datagram was forwarded.
     pub relayed: bool,
+    /// Some forwarded datagram came from or went to a TCP end.
+    pub tcp: bool,
 }
 
 #[derive(Clone)]
@@ -44,6 +54,7 @@ struct Inner {
     addr: SocketAddr,
     idle: Duration,
     next_id: AtomicU64,
+    next_conn: AtomicU64,
     state: Mutex<State>,
 }
 
@@ -52,22 +63,57 @@ struct State {
     allocs: HashMap<u64, Alloc>,
     /// Token: (allocation, side).
     tokens: HashMap<[u8; 16], (u64, usize)>,
-    /// Bound address: (allocation, side).
+    /// Bound UDP address: (allocation, side).
     bound: HashMap<SocketAddr, (u64, usize)>,
+}
+
+/// Where one side of an allocation is.
+enum End {
+    Udp(SocketAddr),
+    /// A TCP tunnel; `conn` tells one attach from the next.
+    Tcp { conn: u64, tx: mpsc::Sender<Vec<u8>> },
+}
+
+/// Where to send one datagram, decided under the lock, sent outside it.
+enum Dest {
+    Udp(SocketAddr),
+    Tcp(mpsc::Sender<Vec<u8>>),
+}
+
+impl End {
+    fn dest(&self) -> Dest {
+        match self {
+            End::Udp(a) => Dest::Udp(*a),
+            End::Tcp { tx, .. } => Dest::Tcp(tx.clone()),
+        }
+    }
 }
 
 struct Alloc {
     /// Side 0 = client, 1 = controller.
     tokens: [[u8; 16]; 2],
-    addrs: [Option<SocketAddr>; 2],
+    ends: [Option<End>; 2],
     bytes: u64,
     forwarded: bool,
+    tcp: bool,
     last: Instant,
 }
 
 impl Alloc {
     fn usage(&self) -> Usage {
-        Usage { bytes: self.bytes, relayed: self.forwarded && self.addrs.iter().all(Option::is_some) }
+        // A datagram passed only while both ends were bound; an end that
+        // closed since (a TCP tunnel closing first) does not undo that.
+        Usage { bytes: self.bytes, relayed: self.forwarded, tcp: self.tcp }
+    }
+
+    /// Counts a datagram of `len` bytes from `side` and says where it goes.
+    fn pass(&mut self, side: usize, len: usize, from_tcp: bool) -> Option<Dest> {
+        self.last = Instant::now();
+        let dst = self.ends[1 - side].as_ref()?.dest();
+        self.bytes += len as u64;
+        self.forwarded = true;
+        self.tcp |= from_tcp || matches!(dst, Dest::Tcp(_));
+        Some(dst)
     }
 }
 
@@ -77,42 +123,50 @@ impl State {
         for t in &a.tokens {
             self.tokens.remove(t);
         }
-        for addr in a.addrs.iter().flatten() {
-            if self.bound.get(addr).is_some_and(|(i, _)| *i == id) {
+        for end in a.ends.iter().flatten() {
+            if let End::Udp(addr) = end
+                && self.bound.get(addr).is_some_and(|(i, _)| *i == id)
+            {
                 self.bound.remove(addr);
             }
         }
         Some(a)
     }
 
+    /// Puts `end` on `side` of allocation `id`, unbinding what was there.
+    fn set_end(&mut self, id: u64, side: usize, end: End) {
+        let a = self.allocs.get_mut(&id).expect("tokens point at live allocations");
+        let new_udp = match &end {
+            End::Udp(a) => Some(*a),
+            End::Tcp { .. } => None,
+        };
+        if let Some(End::Udp(old)) = a.ends[side].replace(end)
+            && Some(old) != new_udp
+            && self.bound.get(&old) == Some(&(id, side))
+        {
+            self.bound.remove(&old);
+        }
+        a.last = Instant::now();
+    }
+
     /// Records that `src` holds `token`; moves the side if it was bound elsewhere.
     fn bind(&mut self, token: &[u8; 16], src: SocketAddr) {
         let Some(&(id, side)) = self.tokens.get(token) else { return };
         // An address stands for one side only.
-        if let Some((other_id, other_side)) = self.bound.remove(&src) {
-            if let Some(a) = self.allocs.get_mut(&other_id) {
-                a.addrs[other_side] = None;
-            }
+        if let Some((other_id, other_side)) = self.bound.remove(&src)
+            && let Some(a) = self.allocs.get_mut(&other_id)
+            && matches!(a.ends[other_side], Some(End::Udp(x)) if x == src)
+        {
+            a.ends[other_side] = None;
         }
-        let a = self.allocs.get_mut(&id).expect("tokens point at live allocations");
-        if let Some(old) = a.addrs[side].replace(src) {
-            if old != src {
-                self.bound.remove(&old);
-            }
-        }
-        a.last = Instant::now();
+        self.set_end(id, side, End::Udp(src));
         self.bound.insert(src, (id, side));
     }
 
-    /// Where a datagram of `len` bytes from `src` goes, if anywhere.
-    fn route(&mut self, src: SocketAddr, len: usize) -> Option<SocketAddr> {
+    /// Where a datagram of `len` bytes from UDP `src` goes, if anywhere.
+    fn route(&mut self, src: SocketAddr, len: usize) -> Option<Dest> {
         let &(id, side) = self.bound.get(&src)?;
-        let a = self.allocs.get_mut(&id)?;
-        a.last = Instant::now();
-        let dst = a.addrs[1 - side]?;
-        a.bytes += len as u64;
-        a.forwarded = true;
-        Some(dst)
+        self.allocs.get_mut(&id)?.pass(side, len, false)
     }
 }
 
@@ -131,7 +185,7 @@ impl Relay {
     pub async fn bind_with_idle(addr: SocketAddr, idle: Duration) -> anyhow::Result<Relay> {
         let socket = UdpSocket::bind(addr).await?;
         let addr = socket.local_addr()?;
-        let inner = Arc::new(Inner { socket, addr, idle, next_id: AtomicU64::new(1), state: Mutex::default() });
+        let inner = Arc::new(Inner { socket, addr, idle, next_id: AtomicU64::new(1), next_conn: AtomicU64::new(1), state: Mutex::default() });
         tokio::spawn(forward(inner.clone()));
         tokio::spawn(sweep(inner.clone()));
         Ok(Relay { inner })
@@ -148,7 +202,7 @@ impl Relay {
         let mut st = self.inner.state.lock().unwrap();
         st.tokens.insert(client, (id, 0));
         st.tokens.insert(controller, (id, 1));
-        st.allocs.insert(id, Alloc { tokens: [client, controller], addrs: [None, None], bytes: 0, forwarded: false, last: Instant::now() });
+        st.allocs.insert(id, Alloc { tokens: [client, controller], ends: [None, None], bytes: 0, forwarded: false, tcp: false, last: Instant::now() });
         Allocation { id, client, controller }
     }
 
@@ -159,6 +213,74 @@ impl Relay {
 
     pub fn usage(&self, id: u64) -> Option<Usage> {
         self.inner.state.lock().unwrap().allocs.get(&id).map(Alloc::usage)
+    }
+
+    /// Makes the side holding `token` a TCP end (replacing what it was);
+    /// `None` for an unknown token.
+    pub fn attach(&self, token: &[u8; 16]) -> Option<RelayEnd> {
+        let mut st = self.inner.state.lock().unwrap();
+        let &(id, side) = st.tokens.get(token)?;
+        let conn = self.inner.next_conn.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel(TCP_END_QUEUE);
+        st.set_end(id, side, End::Tcp { conn, tx });
+        Some(RelayEnd { inner: self.inner.clone(), id, side, conn, rx })
+    }
+}
+
+/// One side of an allocation held by a TCP tunnel.
+pub struct RelayEnd {
+    inner: Arc<Inner>,
+    id: u64,
+    side: usize,
+    conn: u64,
+    rx: mpsc::Receiver<Vec<u8>>,
+}
+
+impl RelayEnd {
+    /// Sends `d` to the other side; dropped if it is unbound, gone or full.
+    /// Never waits.
+    pub fn forward(&self, d: &[u8]) {
+        let dst = {
+            let mut st = self.inner.state.lock().unwrap();
+            let Some(a) = st.allocs.get_mut(&self.id) else { return };
+            if !matches!(a.ends[self.side], Some(End::Tcp { conn, .. }) if conn == self.conn) {
+                return;
+            }
+            a.pass(self.side, d.len(), true)
+        };
+        send(&self.inner, dst, d);
+    }
+
+    /// The next datagram for this end; `None` once the allocation ended or
+    /// another tunnel took this side.
+    pub async fn recv(&mut self) -> Option<Vec<u8>> {
+        self.rx.recv().await
+    }
+}
+
+impl Drop for RelayEnd {
+    fn drop(&mut self) {
+        let mut st = self.inner.state.lock().unwrap();
+        if let Some(a) = st.allocs.get_mut(&self.id)
+            && matches!(a.ends[self.side], Some(End::Tcp { conn, .. }) if conn == self.conn)
+        {
+            a.ends[self.side] = None;
+        }
+    }
+}
+
+/// Sends one datagram without waiting; failures only drop it.
+fn send(inner: &Inner, dst: Option<Dest>, d: &[u8]) {
+    match dst {
+        Some(Dest::Udp(to)) => {
+            if let Err(e) = inner.socket.try_send_to(d, to) {
+                log::debug!("relay send to {to}: {e}");
+            }
+        }
+        Some(Dest::Tcp(tx)) => {
+            let _ = tx.try_send(d.to_vec());
+        }
+        None => {}
     }
 }
 
@@ -183,10 +305,13 @@ async fn forward(inner: Arc<Inner>) {
                 st.route(src, n)
             }
         };
-        if let Some(dst) = dst {
-            if let Err(e) = inner.socket.send_to(d, dst).await {
-                log::debug!("relay send to {dst}: {e}");
+        match dst {
+            Some(Dest::Udp(to)) => {
+                if let Err(e) = inner.socket.send_to(d, to).await {
+                    log::debug!("relay send to {to}: {e}");
+                }
             }
+            other => send(&inner, other, d),
         }
     }
 }
@@ -240,7 +365,103 @@ mod tests {
         assert_eq!(get(&b).as_deref(), Some(&b"hi"[..]));
         b.send_to(b"yo", r.local_addr()).unwrap();
         assert_eq!(get(&a).as_deref(), Some(&b"yo"[..]));
-        assert_eq!(r.usage(al.id), Some(Usage { bytes: 4, relayed: true }));
+        assert_eq!(r.usage(al.id), Some(Usage { bytes: 4, relayed: true, tcp: false }));
+    }
+
+    async fn next(end: &mut RelayEnd) -> Option<Vec<u8>> {
+        tokio::time::timeout(Duration::from_millis(300), end.recv()).await.ok().flatten()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn udp_and_tcp_ends_are_bridged() {
+        let r = relay().await;
+        let al = r.allocate();
+        let a = sock();
+        bind(&a, &r, &al.client).await;
+        let mut end = r.attach(&al.controller).unwrap();
+        a.send_to(b"hi", r.local_addr()).unwrap();
+        assert_eq!(next(&mut end).await.as_deref(), Some(&b"hi"[..]));
+        end.forward(b"yo");
+        assert_eq!(get(&a).as_deref(), Some(&b"yo"[..]));
+        assert_eq!(r.usage(al.id), Some(Usage { bytes: 4, relayed: true, tcp: true }));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_tcp_ends_forward() {
+        let r = relay().await;
+        let al = r.allocate();
+        let mut a = r.attach(&al.client).unwrap();
+        let mut b = r.attach(&al.controller).unwrap();
+        a.forward(b"to-b");
+        assert_eq!(next(&mut b).await.as_deref(), Some(&b"to-b"[..]));
+        b.forward(b"to-a");
+        assert_eq!(next(&mut a).await.as_deref(), Some(&b"to-a"[..]));
+        assert_eq!(r.usage(al.id), Some(Usage { bytes: 8, relayed: true, tcp: true }));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closed_tcp_end_still_counts_as_relayed() {
+        let r = relay().await;
+        let al = r.allocate();
+        let a = sock();
+        bind(&a, &r, &al.client).await;
+        let end = r.attach(&al.controller).unwrap();
+        end.forward(b"yo");
+        assert_eq!(get(&a).as_deref(), Some(&b"yo"[..]));
+        // The controller closes first; the server ends the request after.
+        drop(end);
+        assert_eq!(r.release(al.id), Usage { bytes: 2, relayed: true, tcp: true });
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn released_allocation_ends_tcp_end() {
+        let r = relay().await;
+        let al = r.allocate();
+        let mut end = r.attach(&al.client).unwrap();
+        r.release(al.id);
+        let got = tokio::time::timeout(Duration::from_millis(300), end.recv()).await;
+        assert_eq!(got, Ok(None));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropped_end_unbinds_side() {
+        let r = relay().await;
+        let al = r.allocate();
+        let a = sock();
+        bind(&a, &r, &al.client).await;
+        drop(r.attach(&al.controller).unwrap());
+        a.send_to(b"lost", r.local_addr()).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut again = r.attach(&al.controller).unwrap();
+        // "lost" went nowhere; the new end gets only what comes after it.
+        a.send_to(b"kept", r.local_addr()).unwrap();
+        assert_eq!(next(&mut again).await.as_deref(), Some(&b"kept"[..]));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn full_tcp_end_drops_not_blocks() {
+        let r = relay().await;
+        let al = r.allocate();
+        let a = r.attach(&al.client).unwrap();
+        let _unread = r.attach(&al.controller).unwrap();
+        let start = Instant::now();
+        for _ in 0..500 {
+            a.forward(&[1u8; 1200]);
+        }
+        assert!(start.elapsed() < Duration::from_millis(300));
+        let al2 = r.allocate();
+        let (c, d) = (sock(), sock());
+        bind(&c, &r, &al2.client).await;
+        bind(&d, &r, &al2.controller).await;
+        c.send_to(b"still here", r.local_addr()).unwrap();
+        assert_eq!(get(&d).as_deref(), Some(&b"still here"[..]));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn attach_unknown_token_is_none() {
+        let r = relay().await;
+        r.allocate();
+        assert!(r.attach(&[0xEE; 16]).is_none());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -294,7 +515,7 @@ mod tests {
         bind(&b, &r, &al.controller).await;
         a.send_to(b"abc", r.local_addr()).unwrap();
         assert!(get(&b).is_some());
-        assert_eq!(r.release(al.id), Usage { bytes: 3, relayed: true });
+        assert_eq!(r.release(al.id), Usage { bytes: 3, relayed: true, tcp: false });
         assert_eq!(r.usage(al.id), None);
         a.send_to(b"abc", r.local_addr()).unwrap();
         assert_eq!(get(&b), None);

@@ -4,12 +4,16 @@ A featherweight, open-source, attended remote desktop for Windows, written in Ru
 The person being helped runs one small exe and clicks **Allow**; the helper sees and
 controls their screen. No install, no background service, end-to-end encrypted.
 
-**Status: work in progress.** Plan 4 of 7: a small server matches the helper to the
+**Status: work in progress.** Plan 5 of 7: a small server matches the helper to the
 person being helped by a session code; the helper signs in with GitHub, the other side
 sees who is asking and clicks **Allow**, **Deny** or **Report**. Screen, mouse and
 keyboard then go over an encrypted QUIC link: directly when the two PCs can reach each
 other (UDP hole punching through home routers), otherwise through the server's UDP
-relay, which only passes encrypted packets on. Design: `docs/superpowers/specs/`.
+relay, which only passes encrypted packets on. Where UDP is blocked (some office and
+hotel networks), the apps fall back to TCP: the same QUIC packets travel inside a TLS
+connection to the server's TCP port (443 in production), and the server's relay passes
+them on. Video bitrate steps down when the path cannot keep up. Design:
+`docs/superpowers/specs/`.
 
 ## Try it (Windows 10/11)
 
@@ -25,7 +29,10 @@ relay, which only passes encrypted packets on. Design: `docs/superpowers/specs/`
    ```
 
    It prints its `fingerprint:`; the apps pin it. For two PCs on different networks,
-   set `listen` and `relay_listen` to an address both can reach.
+   set `listen` and `relay_listen` to an address both can reach. With
+   `tcp_fallback = true` it also listens on TCP at the `listen` port, for apps whose
+   network blocks UDP. A public server opens UDP 443 and TCP 443 (`listen =
+   "0.0.0.0:443"`) and the relay's UDP port.
 3. On the PC to be helped: `target\release\featherdesk-client.exe --server 127.0.0.1:47100 --server-fingerprint <64 hex>`.
    Its window shows a code like `123 456 789 · K7QX`.
 4. On the helper's PC: `target\release\featherdesk.exe --server 127.0.0.1:47100 --server-fingerprint <64 hex>`.
@@ -43,8 +50,11 @@ screen", with **Stop** and **Report**.
 ## Limitations
 
 - **Two networks need a server both can reach** (a VPS, or a PC with UDP ports 47100
-  and 47101 forwarded; see `docs/dev/nat-test.md`). Networks that block UDP entirely
-  are not supported until Plan 5 (relay over TCP port 443). IPv4 only for now.
+  and 47101 and TCP port 47100 forwarded; see `docs/dev/nat-test.md`). On a network
+  that blocks UDP, everything goes through the server over TCP: it works, but with
+  more delay than a direct path. A network that lets UDP reach the server's signal
+  port but blocks the relay's UDP port is not detected yet: the client stays on UDP,
+  and the session fails when no direct path works. IPv4 only for now.
 - **Administrator windows:** Windows does not let a normal program type into or click
   elevated windows (Task Manager, installers). The controller's title then says
   "input blocked". The client user can press **Restart as administrator** and approve

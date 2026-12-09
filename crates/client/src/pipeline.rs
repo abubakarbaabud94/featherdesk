@@ -32,6 +32,11 @@ where
         &self.capturer
     }
 
+    /// The encoder, e.g. to change its bitrate.
+    pub fn encoder_mut(&mut self) -> &mut E {
+        &mut self.encoder
+    }
+
     pub fn request_keyframe(&mut self) {
         self.keyframe_pending = true;
     }

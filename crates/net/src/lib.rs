@@ -8,6 +8,7 @@ mod peer;
 mod secret;
 mod session;
 mod signal;
+mod tunnel;
 mod verify;
 
 use std::net::SocketAddr;
@@ -24,6 +25,7 @@ pub use peer::Peer;
 pub use secret::{BadSecret, Secret};
 pub use session::Session;
 pub use signal::{SignalIncoming, SignalLink, SignalListener, connect_signal};
+pub use tunnel::{TCP_ALPN, TUNNEL_WAIT, TunnelAcceptor, TunnelRead, TunnelWrite, UDP_WAIT, tunnel_connect};
 #[doc(hidden)]
 pub use signal::{SilentPeer, connect_silent};
 
@@ -106,7 +108,7 @@ impl Listener {
     }
 }
 
-fn unspecified_for(addr: SocketAddr) -> SocketAddr {
+pub(crate) fn unspecified_for(addr: SocketAddr) -> SocketAddr {
     if addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" }.parse().unwrap()
 }
 

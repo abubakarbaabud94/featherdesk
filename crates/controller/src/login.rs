@@ -119,20 +119,35 @@ pub trait LoginUi {
     fn login_code(&self, user_code: &str, verification_uri: &str);
 }
 
+/// A link to the server: `first` if given (a fresh one), else a new one.
+async fn open(
+    peer: &Peer,
+    first: &mut Option<SignalLink>,
+    server: SocketAddr,
+    fp: Fingerprint,
+) -> Result<SignalLink> {
+    match first.take() {
+        Some(link) => Ok(link),
+        None => peer
+            .signal(server, fp)
+            .await
+            .context("cannot reach the server"),
+    }
+}
+
 /// Signs in: resumes with the stored token, or runs GitHub's device flow.
+/// Uses `first` (a link nothing was sent on yet) before opening others.
 /// Returns the signal link (logged in) and this user's profile.
 pub async fn ensure(
     peer: &Peer,
+    mut first: Option<SignalLink>,
     server: SocketAddr,
     fp: Fingerprint,
     tokens: &TokenFile,
     ui: &impl LoginUi,
 ) -> Result<(SignalLink, Profile)> {
     if let Some(token) = tokens.load() {
-        let link = peer
-            .signal(server, fp)
-            .await
-            .context("cannot reach the server")?;
+        let link = open(peer, &mut first, server, fp).await?;
         link.send(&Signal::Resume { token }).await?;
         match next(&link).await? {
             Signal::LoggedIn { token, profile } => {
@@ -144,10 +159,7 @@ pub async fn ensure(
             other => bail!("unexpected answer from the server: {other:?}"),
         }
     }
-    let link = peer
-        .signal(server, fp)
-        .await
-        .context("cannot reach the server")?;
+    let link = open(peer, &mut first, server, fp).await?;
     link.send(&Signal::StartLogin).await?;
     loop {
         match next(&link).await? {
@@ -226,7 +238,7 @@ mod tests {
         let tokens = TokenFile::at(temp_file("stale"));
         tokens.save(&[9; 32]).unwrap();
         let ui = Recorder::default();
-        let (_link, profile) = ensure(&peer, addr, id.fingerprint(), &tokens, &ui)
+        let (_link, profile) = ensure(&peer, None, addr, id.fingerprint(), &tokens, &ui)
             .await
             .unwrap();
         assert_eq!(profile.login, "fake-helper");
@@ -240,7 +252,7 @@ mod tests {
 
         // The saved token now resumes without a new login.
         let ui2 = Recorder::default();
-        let (_link, again) = ensure(&peer, addr, id.fingerprint(), &tokens, &ui2)
+        let (_link, again) = ensure(&peer, None, addr, id.fingerprint(), &tokens, &ui2)
             .await
             .unwrap();
         assert_eq!(again.login, "fake-helper");

@@ -12,12 +12,14 @@ pub struct SignalLink {
     _endpoint: quinn::Endpoint,
     conn: quinn::Connection,
     ctl: Framed,
+    /// Runs through a TCP tunnel (UDP was blocked).
+    pub(crate) tunnel: bool,
 }
 
 impl SignalLink {
     pub(crate) async fn open(endpoint: quinn::Endpoint, conn: quinn::Connection) -> Result<SignalLink, NetError> {
         let (send, recv) = conn.open_bi().await.map_err(session::conn_err)?;
-        let link = SignalLink { _endpoint: endpoint, conn, ctl: Framed::new(send, recv) };
+        let link = SignalLink { _endpoint: endpoint, conn, ctl: Framed::new(send, recv), tunnel: false };
         link.send(&Signal::Hello { version: SIGNAL_VERSION }).await?;
         link.expect_hello().await?;
         Ok(link)
@@ -25,7 +27,7 @@ impl SignalLink {
 
     async fn accept(endpoint: quinn::Endpoint, conn: quinn::Connection) -> Result<SignalLink, NetError> {
         let (send, recv) = conn.accept_bi().await.map_err(session::conn_err)?;
-        let link = SignalLink { _endpoint: endpoint, conn, ctl: Framed::new(send, recv) };
+        let link = SignalLink { _endpoint: endpoint, conn, ctl: Framed::new(send, recv), tunnel: false };
         link.expect_hello().await?;
         link.send(&Signal::Hello { version: SIGNAL_VERSION }).await?;
         Ok(link)
@@ -50,6 +52,12 @@ impl SignalLink {
     /// Next signal; `None` when the peer closed cleanly.
     pub async fn recv(&self) -> Result<Option<Signal>, NetError> {
         self.ctl.recv().await
+    }
+
+    /// This link runs through a TCP tunnel: the app has no UDP path, so
+    /// it has no candidates and its sessions go through the TCP relay.
+    pub fn is_tunnel(&self) -> bool {
+        self.tunnel
     }
 
     /// The port of this app's socket (the session uses the same one).

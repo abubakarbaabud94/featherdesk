@@ -71,6 +71,16 @@ impl MfEncoder {
         Err(PlatformError::NoEncoder)
     }
 
+    /// Changes the target bitrate of a running encoder. Without `ICodecAPI`
+    /// (some encoders) it does nothing.
+    pub fn set_bitrate(&mut self, bps: u32) -> Result<(), PlatformError> {
+        match &self.codec {
+            Some(c) => unsafe { c.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &variant_u32(bps))? },
+            None => log::debug!("this encoder cannot change its bitrate"),
+        }
+        Ok(())
+    }
+
     pub fn kind(&self) -> EncoderKind {
         self.kind
     }

@@ -390,6 +390,7 @@ dependencies = [
  "featherdesk-net",
  "featherdesk-platform",
  "featherdesk-proto",
+ "featherdesk-server",
  "log",
  "tokio",
  "windows",
@@ -417,15 +418,18 @@ dependencies = [
  "featherdesk-proto",
  "log",
  "pem 3.0.6",
+ "postcard",
  "quinn",
  "rcgen",
  "ring",
  "rustls",
  "serde",
  "sha2 0.11.3",
+ "socket2",
  "spake2",
  "thiserror",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

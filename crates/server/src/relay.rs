@@ -259,10 +259,10 @@ impl RelayEnd {
 impl Drop for RelayEnd {
     fn drop(&mut self) {
         let mut st = self.inner.state.lock().unwrap();
-        if let Some(a) = st.allocs.get_mut(&self.id) {
-            if matches!(a.ends[self.side], Some(End::Tcp { conn, .. }) if conn == self.conn) {
-                a.ends[self.side] = None;
-            }
+        if let Some(a) = st.allocs.get_mut(&self.id)
+            && matches!(a.ends[self.side], Some(End::Tcp { conn, .. }) if conn == self.conn)
+        {
+            a.ends[self.side] = None;
         }
     }
 }

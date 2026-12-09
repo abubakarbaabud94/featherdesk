@@ -19,6 +19,23 @@ How light it is, measured on one PC (Task Manager's "Memory"):
 The client exe is about 2.6 MB. Most of the session memory is the graphics card's
 video encoder and decoder, which exist only while a session runs.
 
+## Getting featherdesk
+
+featherdesk needs a server that both PCs can reach, and there is no public one: whoever
+offers help runs their own (`docs/self-host.md`, one binary on a small VPS). So the
+release zip on GitHub has no server built in. Two ways to use it:
+
+- **Hand out copies built for your server** (recommended). On a PC with Rust, run
+  `.\scripts\release.ps1 -Server <host:port> -Fingerprint <64 hex>`. Those copies find
+  your server on a double-click, as described below.
+- **Use the release exes from a terminal**, naming the server each time:
+  ```powershell
+  .\featherdesk-client.exe --server <host:port> --server-fingerprint <64 hex>
+  .\featherdesk.exe --server <host:port> --server-fingerprint <64 hex>
+  ```
+
+Started with no server, an exe says so in a message box and exits.
+
 ## For the person being helped
 
 1. Run `featherdesk-client.exe`. Nothing is installed.

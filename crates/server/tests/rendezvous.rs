@@ -306,7 +306,7 @@ async fn client_gone_after_allow_releases_relay() {
 fn summary_names_path_and_bytes() {
     assert_eq!(session_summary("a", 123_456_789, 75, Usage::default()), "session @a \u{2192} 123456789: 75 s, direct");
     assert_eq!(
-        session_summary("a", 123_456_789, 75, Usage { bytes: 2_400_000, relayed: true }),
+        session_summary("a", 123_456_789, 75, Usage { bytes: 2_400_000, relayed: true, tcp: false }),
         "session @a \u{2192} 123456789: 75 s, relay, 2.4 MB"
     );
 }

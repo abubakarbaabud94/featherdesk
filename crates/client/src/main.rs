@@ -81,8 +81,24 @@ enum UiCommand {
     Report,
 }
 
+/// Marks an error the window already showed (the end-of-session notice).
+#[derive(Debug)]
+struct Shown;
+
+impl std::fmt::Display for Shown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("shown in the window")
+    }
+}
+
+/// Whether `main` still has to show `e` in a message box.
+fn needs_box(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Shown>().is_none()
+}
+
 struct Args {
-    server: SocketAddr,
+    /// `host:port`, looked up on each connect.
+    server: String,
     fingerprint: Fingerprint,
     /// Carry everything over TCP, as when UDP is blocked (tests).
     force_tcp: bool,
@@ -93,7 +109,9 @@ fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     if let Err(e) = run() {
         eprintln!("featherdesk-client: {e:#}");
-        featherdesk_platform::windows::error_box(&format!("{e:#}"));
+        if needs_box(&e) {
+            featherdesk_platform::windows::error_box(&format!("{e:#}"));
+        }
         std::process::exit(1);
     }
 }
@@ -119,7 +137,7 @@ fn parse_args() -> Result<Args> {
     let no_server = || text::tr(text::lang(), text::T::NoServer);
     let server = builtin::pick(server, builtin::SERVER).with_context(no_server)?;
     let fingerprint = builtin::pick(fingerprint, builtin::SERVER_FINGERPRINT).with_context(no_server)?;
-    let server = builtin::resolve_v4(&server).with_context(|| format!("bad server address: {server}"))?;
+    anyhow::ensure!(builtin::valid_address(&server), "bad server address: {server} (expected host:port)");
     let fingerprint = fingerprint.parse().context("bad --server-fingerprint")?;
     Ok(Args { server, fingerprint, force_tcp })
 }
@@ -141,9 +159,11 @@ fn run() -> Result<()> {
                 .build()
                 .map_err(anyhow::Error::from)
                 .and_then(|rt| rt.block_on(serve(args, cmd_rx, UiHandle(win))));
-            *ended.lock().unwrap() = notice::end_notice(text::lang(), &result);
+            let notice = notice::end_notice(text::lang(), &result);
+            let shown = notice.is_some();
+            *ended.lock().unwrap() = notice;
             ui::post(win, WM_ENDED, 0);
-            result
+            if shown { result.map_err(|e| e.context(Shown)) } else { result }
         })
     };
 
@@ -217,7 +237,7 @@ async fn serve(args: Args, mut cmds: mpsc::UnboundedReceiver<UiCommand>, ui: UiH
         // sees is then the one the controller can reach the session at.
         // Without UDP, a TCP tunnel to the server instead.
         let reached = tokio::select! {
-            r = Peer::reach(args.server, args.fingerprint, args.force_tcp) => r,
+            r = reach(&args) => r,
             _ = quit_requested(&mut cmds) => return Ok(()),
             _ = tokio::signal::ctrl_c() => return Ok(()),
         };
@@ -235,7 +255,7 @@ async fn serve(args: Args, mut cmds: mpsc::UnboundedReceiver<UiCommand>, ui: UiH
                     Flow::Lost => log::warn!("lost the server link"),
                 }
             }
-            Err(e) => log::warn!("cannot reach the server: {e}"),
+            Err(e) => log::warn!("cannot reach the server: {e:#}"),
         }
         ui.update(Update::Status(text::tr(text::lang(), text::T::Retrying).into()));
         let wait = reconnect::delay(attempt);
@@ -246,6 +266,13 @@ async fn serve(args: Args, mut cmds: mpsc::UnboundedReceiver<UiCommand>, ui: UiH
             _ = tokio::signal::ctrl_c() => return Ok(()),
         }
     }
+}
+
+/// Looks the server up (again on every attempt, so a network that comes up
+/// late or a changed address is picked up) and links to it.
+async fn reach(args: &Args) -> Result<(Peer, SignalLink)> {
+    let addr = builtin::resolve_v4(&args.server).with_context(|| format!("cannot look up {}", args.server))?;
+    Ok(Peer::reach(addr, args.fingerprint, args.force_tcp).await?)
 }
 
 /// How a server link ended without an error.
@@ -659,6 +686,26 @@ fn open_pipeline(device: &D3DDevice, index: u32, bps: u32, allow_hw: bool) -> Re
     Ok(Pipeline::new(capturer, encoder))
 }
 
+/// Opens monitor `want`, else `current` again. While neither opens (the
+/// desktop is away: UAC prompt, lock screen) keeps trying `current` every
+/// `every`, as capture does, instead of ending the session. None on `stop`.
+fn reopen<T>(want: u32, current: u32, stop: &AtomicBool, every: Duration, mut open: impl FnMut(u32) -> Result<T>) -> Option<(T, u32)> {
+    match open(want) {
+        Ok(p) => return Some((p, want)),
+        Err(e) => log::warn!("could not open monitor {}: {e:#}", want + 1),
+    }
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return None;
+        }
+        match open(current) {
+            Ok(p) => return Some((p, current)),
+            Err(e) => log::debug!("monitor {} not available yet: {e:#}", current + 1),
+        }
+        std::thread::sleep(every);
+    }
+}
+
 /// Runs on its own thread: COM, D3D and Media Foundation objects live here.
 fn capture_loop(
     tx: mpsc::Sender<PipelineOut>,
@@ -683,16 +730,11 @@ fn capture_loop(
         if want != NO_MONITOR_CHANGE && want != current {
             // The old pipeline goes first: two hardware encoders at once cost ~45 MB more.
             drop(pipeline);
-            pipeline = match open_pipeline(&device, want, rate.bps(), allow_hw) {
-                Ok(p) => {
-                    current = want;
-                    p
-                }
-                Err(e) => {
-                    log::warn!("could not open monitor {}: {e:#}", want + 1);
-                    open_pipeline(&device, current, rate.bps(), allow_hw)?
-                }
-            };
+            let bps = rate.bps();
+            match reopen(want, current, &stop, Duration::from_millis(500), |i| open_pipeline(&device, i, bps, allow_hw)) {
+                Some((p, now)) => (pipeline, current) = (p, now),
+                None => break,
+            }
             let _ = list_tx.send(monitor_list(&device, current));
         }
         if wants.key.swap(false, Ordering::SeqCst) {
@@ -702,8 +744,20 @@ fn capture_loop(
         let ts = start.elapsed().as_micros() as u64;
         match pipeline.step(wait, ts)? {
             Some(cfg @ PipelineOut::Config(_)) => {
-                // A new size means the screen was (re)opened: it may have moved.
+                // A new size means the screen was (re)opened: it may have moved,
+                // or be another monitor (the one shown was unplugged).
                 *monitor.lock().unwrap() = pipeline.capturer().desktop_rect();
+                if pipeline.capturer().monitor() != current {
+                    current = pipeline.capturer().monitor();
+                }
+                let list = monitor_list(&device, current);
+                list_tx.send_if_modified(|old| {
+                    let changed = *old != list;
+                    if changed {
+                        *old = list;
+                    }
+                    changed
+                });
                 // Never dropped: the controller must know the size.
                 if tx.blocking_send(cfg).is_err() {
                     break;
@@ -735,6 +789,55 @@ fn capture_loop(
         next_tick = next_tick.max(now) + FRAME_INTERVAL;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod fix_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    fn opener<'a>(fail: &'static [u32], calls: &'a RefCell<Vec<u32>>, fails_left: &'a RefCell<u32>) -> impl FnMut(u32) -> Result<u32> + 'a {
+        move |i| {
+            calls.borrow_mut().push(i);
+            if fail.contains(&i) || *fails_left.borrow() > 0 {
+                let mut n = fails_left.borrow_mut();
+                *n = n.saturating_sub(1);
+                anyhow::bail!("monitor {i} unavailable")
+            }
+            Ok(i)
+        }
+    }
+
+    #[test]
+    fn switch_opens_the_wanted_monitor() {
+        let (calls, left) = (RefCell::new(vec![]), RefCell::new(0));
+        let stop = AtomicBool::new(false);
+        assert_eq!(reopen(1, 0, &stop, Duration::ZERO, opener(&[], &calls, &left)), Some((1, 1)));
+        assert_eq!(*calls.borrow(), vec![1]);
+    }
+
+    #[test]
+    fn switch_waits_for_the_desktop() {
+        // The wanted monitor and then the current one fail twice (UAC prompt):
+        // keep trying the current one instead of ending the session.
+        let (calls, left) = (RefCell::new(vec![]), RefCell::new(3));
+        let stop = AtomicBool::new(false);
+        assert_eq!(reopen(1, 0, &stop, Duration::ZERO, opener(&[], &calls, &left)), Some((0, 0)));
+        assert_eq!(*calls.borrow(), vec![1, 0, 0, 0]);
+    }
+
+    #[test]
+    fn switch_gives_up_on_stop() {
+        let (calls, left) = (RefCell::new(vec![]), RefCell::new(0));
+        let stop = AtomicBool::new(true);
+        assert_eq!(reopen(1, 0, &stop, Duration::ZERO, opener(&[0, 1], &calls, &left)), None);
+    }
+
+    #[test]
+    fn an_error_the_window_showed_gets_no_second_box() {
+        assert!(needs_box(&anyhow::anyhow!("bad --server-fingerprint")));
+        assert!(!needs_box(&anyhow::anyhow!("capture stopped").context(Shown)));
+    }
 }
 
 #[cfg(test)]

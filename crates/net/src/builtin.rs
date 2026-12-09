@@ -24,6 +24,15 @@ pub fn pick(arg: Option<String>, builtin: Option<&str>) -> Option<String> {
     arg.or_else(|| builtin.map(str::to_owned))
 }
 
+/// `host:port` in form, without looking the name up: the apps look it up
+/// each time they connect, so a network that is not up yet is retried.
+pub fn valid_address(s: &str) -> bool {
+    match s.rsplit_once(':') {
+        Some((host, port)) => !host.is_empty() && !host.contains(char::is_whitespace) && port.parse::<u16>().is_ok(),
+        None => false,
+    }
+}
+
 /// The first IPv4 address of `host_port` (v1 is IPv4 only, and `localhost`
 /// resolves to `::1` first on Windows).
 pub fn resolve_v4(host_port: &str) -> io::Result<SocketAddr> {
@@ -42,6 +51,15 @@ mod tests {
         assert_eq!(pick(Some("a:1".into()), Some("b:2")).as_deref(), Some("a:1"));
         assert_eq!(pick(None, Some("b:2")).as_deref(), Some("b:2"));
         assert_eq!(pick(None, None), None);
+    }
+
+    #[test]
+    fn address_is_checked_without_lookup() {
+        assert!(valid_address("no-such-host.invalid:47100"));
+        assert!(valid_address("127.0.0.1:443"));
+        assert!(!valid_address("nohost"));
+        assert!(!valid_address("host:99999"));
+        assert!(!valid_address(":443"));
     }
 
     #[test]

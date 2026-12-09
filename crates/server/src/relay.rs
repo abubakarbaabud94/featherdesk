@@ -101,7 +101,9 @@ struct Alloc {
 
 impl Alloc {
     fn usage(&self) -> Usage {
-        Usage { bytes: self.bytes, relayed: self.forwarded && self.ends.iter().all(Option::is_some), tcp: self.tcp }
+        // A datagram passed only while both ends were bound; an end that
+        // closed since (a TCP tunnel closing first) does not undo that.
+        Usage { bytes: self.bytes, relayed: self.forwarded, tcp: self.tcp }
     }
 
     /// Counts a datagram of `len` bytes from `side` and says where it goes.
@@ -395,6 +397,20 @@ mod tests {
         b.forward(b"to-a");
         assert_eq!(next(&mut a).await.as_deref(), Some(&b"to-a"[..]));
         assert_eq!(r.usage(al.id), Some(Usage { bytes: 8, relayed: true, tcp: true }));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closed_tcp_end_still_counts_as_relayed() {
+        let r = relay().await;
+        let al = r.allocate();
+        let a = sock();
+        bind(&a, &r, &al.client).await;
+        let end = r.attach(&al.controller).unwrap();
+        end.forward(b"yo");
+        assert_eq!(get(&a).as_deref(), Some(&b"yo"[..]));
+        // The controller closes first; the server ends the request after.
+        drop(end);
+        assert_eq!(r.release(al.id), Usage { bytes: 2, relayed: true, tcp: true });
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

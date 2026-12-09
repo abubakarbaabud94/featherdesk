@@ -1,3 +1,4 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! featherdesk: shows and controls a client's screen.
 //!
 //! `featherdesk --server <host:port> --server-fingerprint <64 hex> [--code "<code>"]`
@@ -13,22 +14,25 @@ mod login;
 mod start_ui;
 mod window;
 
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::SocketAddr;
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use connect::Outcome;
-use featherdesk_net::{Fingerprint, Peer, Session};
+use featherdesk_net::{Fingerprint, Peer, Session, builtin};
 use featherdesk_platform::windows::{D3DDevice, GpuFrame, MfDecoder, Renderer, set_dpi_aware};
 use featherdesk_platform::{Decoder, Size};
-use featherdesk_proto::{GoneReason, InputEvent, Message, MouseButton, SessionCode, VideoFrame};
+use featherdesk_proto::{GoneReason, InputEvent, Message, MonitorInfo, MouseButton, SessionCode, VideoFrame};
 use gate::{FrameGate, GateDecision};
 use login::TokenFile;
 use start_ui::{StartEvent, StartHandle, StartUpdate};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use window::{Event, SendHwnd, TIMER_TITLE, WM_BLOCKED, WM_ENDED, WM_FRAMES};
+use window::{Event, SendHwnd, TIMER_TITLE, WM_BLOCKED, WM_ENDED, WM_FRAMES, WM_MONITORS};
+
+/// The client's latest monitor list, from the network thread to the window.
+static MONITORS: Mutex<Option<(Vec<MonitorInfo>, u8)>> = Mutex::new(None);
 
 /// How often to ask again for a keyframe while waiting for one.
 const KEYFRAME_RETRY: Duration = Duration::from_millis(500);
@@ -41,6 +45,7 @@ const RESTARTING: &str = "<restarting as administrator>";
 enum Command {
     RequestKeyframe,
     Input(InputEvent),
+    SelectMonitor(u8),
     Close,
 }
 
@@ -61,12 +66,16 @@ struct Args {
 }
 
 fn main() {
+    featherdesk_platform::windows::attach_parent_console();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     if let Err(e) = run() {
         eprintln!("featherdesk: {e:#}");
+        featherdesk_platform::windows::error_box(&format!("{e:#}"));
         std::process::exit(1);
     }
 }
+
+const NO_SERVER: &str = "This copy of featherdesk has no server set: start it with --server <host:port> --server-fingerprint <64 hex>.";
 
 const USAGE: &str = "usage: featherdesk --server <host:port> --server-fingerprint <64 hex> [--code \"<code>\"] [--force-relay] [--force-tcp]\n       featherdesk --logout\n  --force-relay  connect through the server's relay even if a direct path works (for tests)\n  --force-tcp    carry everything over TCP, as when UDP is blocked (for tests)";
 
@@ -88,19 +97,15 @@ fn parse_args() -> Result<Option<Args>> {
                 return Ok(None);
             }
             "-h" | "--help" => {
-                println!("{USAGE}");
+                println!("{USAGE}{}", builtin::usage_note());
                 std::process::exit(0);
             }
             other => bail!("unknown argument: {other}\n{USAGE}"),
         }
     }
-    let server = server.with_context(|| format!("--server is required\n{USAGE}"))?;
-    let fp = fp.with_context(|| format!("--server-fingerprint is required\n{USAGE}"))?;
-    let server = server
-        .to_socket_addrs()
-        .with_context(|| format!("bad server address: {server}"))?
-        .next()
-        .with_context(|| format!("no address for {server}"))?;
+    let server = builtin::pick(server, builtin::SERVER).context(NO_SERVER)?;
+    let fp = builtin::pick(fp, builtin::SERVER_FINGERPRINT).context(NO_SERVER)?;
+    let server = builtin::resolve_v4(&server).with_context(|| format!("bad server address: {server}"))?;
     let code = code.map(|c| c.parse::<SessionCode>().with_context(|| format!("bad code: {c}"))).transpose()?;
     Ok(Some(Args { server, fingerprint: fp.parse().context("bad --server-fingerprint")?, code, force_relay, force_tcp }))
 }
@@ -223,6 +228,14 @@ fn run() -> Result<()> {
         Event::TogglePassthrough => {
             hook::set_enabled(!hook::enabled());
             window::set_passthrough_checked(hwnd, hook::enabled());
+        }
+        Event::Monitors => {
+            if let Some((list, current)) = MONITORS.lock().unwrap().take() {
+                window::set_monitor_items(hwnd, &window::monitor_items(&list, current));
+            }
+        }
+        Event::SelectMonitor(i) => {
+            let _ = ui.cmd_tx.send(Command::SelectMonitor(i));
         }
         Event::InputBlocked => {
             window::set_title(hwnd, &format!("{title} — input blocked: an administrator window is in front"));
@@ -444,6 +457,11 @@ async fn network(
                 Ok(Some(Message::VideoConfig { width, height })) => log::info!("remote screen {width}x{height}"),
                 Ok(Some(Message::Bye { reason })) => return Some(format!("the other side closed the session ({reason})")),
                 Ok(Some(Message::InputBlocked)) => window::post(hwnd, WM_BLOCKED),
+                Ok(Some(Message::Monitors { list, current })) => {
+                    log::info!("the other side has {} monitor(s), showing {}", list.len(), u32::from(current) + 1);
+                    *MONITORS.lock().unwrap() = Some((list, current));
+                    window::post(hwnd, WM_MONITORS);
+                }
                 Ok(Some(Message::RestartingElevated)) => return Some(RESTARTING.into()),
                 Ok(Some(other)) => log::debug!("ignoring {other:?}"),
                 Ok(None) => return Some("the other side closed the session".into()),
@@ -457,6 +475,11 @@ async fn network(
                 }
                 Some(Command::Input(ev)) => {
                     if let Err(e) = session.send(&Message::Input(ev)).await {
+                        return Some(e.to_string());
+                    }
+                }
+                Some(Command::SelectMonitor(index)) => {
+                    if let Err(e) = session.send(&Message::SelectMonitor { index }).await {
                         return Some(e.to_string());
                     }
                 }

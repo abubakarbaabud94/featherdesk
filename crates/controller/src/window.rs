@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use anyhow::{Context, Result};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use featherdesk_platform::windows::INJECTED_MARK;
-use featherdesk_proto::{InputEvent, MouseButton};
+use featherdesk_proto::{InputEvent, MonitorInfo, MouseButton};
 use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture};
@@ -20,8 +20,17 @@ pub const WM_ENDED: u32 = WM_APP + 2;
 pub const WM_HOOKKEY: u32 = WM_APP + 3;
 /// Posted by the network thread when the client reports blocked input.
 pub const WM_BLOCKED: u32 = WM_APP + 4;
+/// Posted by the network thread when the client sent its monitor list.
+pub const WM_MONITORS: u32 = WM_APP + 5;
 /// System menu item: send Win key and Alt+Tab to the remote side.
 pub const IDM_PASSTHROUGH: u32 = 0x0010;
+/// System menu items for the client's monitors: item `i` is
+/// `IDM_MONITOR_BASE + 0x10 * i` (WM_SYSCOMMAND ids are multiples of 16).
+pub const IDM_MONITOR_BASE: u32 = 0x0100;
+/// The separator above the monitor items (has an id so it can be removed).
+const IDM_MONITOR_SEPARATOR: u32 = 0x00F0;
+/// At most this many monitors are listed (as on the client).
+pub const MAX_MONITORS: u32 = 8;
 /// Timer that clears the "input blocked" title.
 pub const TIMER_TITLE: usize = 1;
 
@@ -40,6 +49,10 @@ pub enum Event {
     FocusLost,
     TogglePassthrough,
     InputBlocked,
+    /// The client sent a new monitor list.
+    Monitors,
+    /// The user picked monitor `n` (0-based) in the window menu.
+    SelectMonitor(u8),
     Timer(usize),
 }
 
@@ -126,6 +139,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
         WM_BLOCKED => dispatch(Event::InputBlocked),
         WM_TIMER => dispatch(Event::Timer(wparam.0)),
         WM_SYSCOMMAND if (wparam.0 as u32 & 0xFFF0) == IDM_PASSTHROUGH => dispatch(Event::TogglePassthrough),
+        WM_SYSCOMMAND if monitor_of(wparam.0 as u32 & 0xFFF0).is_some() => {
+            dispatch(Event::SelectMonitor(monitor_of(wparam.0 as u32 & 0xFFF0).unwrap_or(0)))
+        }
+        WM_MONITORS => dispatch(Event::Monitors),
         WM_FRAMES => dispatch(Event::Frames),
         WM_ENDED => dispatch(Event::Ended),
         WM_SIZE => dispatch(Event::Resized((lparam.0 & 0xFFFF) as u32, ((lparam.0 >> 16) & 0xFFFF) as u32)),
@@ -207,6 +224,48 @@ pub fn destroy(hwnd: HWND) {
     }
 }
 
+/// The window-menu entries for the client's monitors: (id, label, checked).
+/// None with a single monitor: there is nothing to pick.
+pub fn monitor_items(list: &[MonitorInfo], current: u8) -> Vec<(u32, String, bool)> {
+    if list.len() < 2 {
+        return Vec::new();
+    }
+    list.iter()
+        .take(MAX_MONITORS as usize)
+        .enumerate()
+        .map(|(i, m)| {
+            let main = if m.primary { " (main)" } else { "" };
+            let label = format!("Monitor {}: {}×{}{main}", i + 1, m.width, m.height);
+            (IDM_MONITOR_BASE + 0x10 * i as u32, label, i == usize::from(current))
+        })
+        .collect()
+}
+
+/// The monitor a window-menu command picks, if it is a monitor item.
+pub fn monitor_of(cmd: u32) -> Option<u8> {
+    let n = cmd.checked_sub(IDM_MONITOR_BASE)?;
+    (n % 0x10 == 0 && n / 0x10 < MAX_MONITORS).then_some((n / 0x10) as u8)
+}
+
+/// Replaces the monitor entries of the window menu with `items`.
+pub fn set_monitor_items(hwnd: HWND, items: &[(u32, String, bool)]) {
+    unsafe {
+        let menu = GetSystemMenu(hwnd, false);
+        let _ = DeleteMenu(menu, IDM_MONITOR_SEPARATOR, MF_BYCOMMAND);
+        for i in 0..MAX_MONITORS {
+            let _ = DeleteMenu(menu, IDM_MONITOR_BASE + 0x10 * i, MF_BYCOMMAND);
+        }
+        if items.is_empty() {
+            return;
+        }
+        let _ = AppendMenuW(menu, MF_SEPARATOR, IDM_MONITOR_SEPARATOR as usize, None);
+        for (id, label, checked) in items {
+            let flag = if *checked { MF_CHECKED } else { MF_UNCHECKED };
+            let _ = AppendMenuW(menu, MF_STRING | flag, *id as usize, &HSTRING::from(label.as_str()));
+        }
+    }
+}
+
 /// Ticks the passthrough item in the system menu.
 pub fn set_passthrough_checked(hwnd: HWND, on: bool) {
     unsafe {
@@ -262,3 +321,37 @@ pub fn post_with(hwnd: SendHwnd, msg: u32, wparam: usize) {
 #[derive(Clone, Copy)]
 pub struct SendHwnd(pub HWND);
 unsafe impl Send for SendHwnd {}
+
+#[cfg(test)]
+mod monitor_menu_tests {
+    use super::*;
+    use featherdesk_proto::MonitorInfo;
+
+    #[test]
+    fn one_monitor_has_no_items() {
+        assert!(monitor_items(&[MonitorInfo { width: 1920, height: 1080, primary: true }], 0).is_empty());
+    }
+
+    #[test]
+    fn items_are_labelled_and_checked() {
+        let list = [
+            MonitorInfo { width: 1920, height: 1080, primary: true },
+            MonitorInfo { width: 1280, height: 1024, primary: false },
+        ];
+        assert_eq!(
+            monitor_items(&list, 1),
+            vec![
+                (0x0100, "Monitor 1: 1920×1080 (main)".to_string(), false),
+                (0x0110, "Monitor 2: 1280×1024".to_string(), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn menu_ids_map_back() {
+        assert_eq!(monitor_of(0x0100), Some(0));
+        assert_eq!(monitor_of(0x0110), Some(1));
+        assert_eq!(monitor_of(0x0100 + 0x10 * 8), None); // past MAX_MONITORS
+        assert_eq!(monitor_of(0x0010), None); // the passthrough item
+    }
+}

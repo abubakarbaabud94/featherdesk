@@ -63,6 +63,11 @@ impl DxgiCapturer {
         self.st.as_ref().map(|s| s.rect)
     }
 
+    /// The monitor being captured (it changes if that one was unplugged).
+    pub fn monitor(&self) -> u32 {
+        self.monitor
+    }
+
     /// Tries to get the desktop back. `Reset` on success, `Timeout` otherwise.
     fn retry(&mut self, timeout_ms: u32) -> CaptureEvent<GpuFrame> {
         let wait = RETRY_EVERY.saturating_sub(self.last_try.elapsed());
@@ -71,6 +76,12 @@ impl DxgiCapturer {
             return CaptureEvent::Timeout;
         }
         self.last_try = Instant::now();
+        let count = list_monitors(&self.dev).map(|l| l.len()).unwrap_or(0);
+        let monitor = retry_monitor(self.monitor, count);
+        if monitor != self.monitor {
+            log::info!("monitor {} is gone, capturing monitor {}", self.monitor + 1, monitor + 1);
+            self.monitor = monitor;
+        }
         match State::new(&self.dev, self.monitor) {
             Ok(st) => {
                 self.size = st.size;
@@ -83,6 +94,39 @@ impl DxgiCapturer {
                 CaptureEvent::Timeout
             }
         }
+    }
+}
+
+/// The monitor to retry: the same one while it exists, else the first (it
+/// was unplugged). With no monitor listed at all (secure desktop), the same.
+fn retry_monitor(monitor: u32, count: usize) -> u32 {
+    if count == 0 || (monitor as usize) < count { monitor } else { 0 }
+}
+
+/// One monitor, as `list_monitors` sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorDesc {
+    pub width: u32,
+    pub height: u32,
+    /// The main display: its desktop area starts at (0, 0).
+    pub primary: bool,
+}
+
+/// The monitors `DxgiCapturer::new(dev, i)` can open, in the same order.
+pub fn list_monitors(dev: &D3DDevice) -> Result<Vec<MonitorDesc>, PlatformError> {
+    unsafe {
+        let adapter = dev.device.cast::<IDXGIDevice>()?.GetAdapter()?;
+        let mut list = Vec::new();
+        // EnumOutputs fails with DXGI_ERROR_NOT_FOUND past the last one.
+        while let Ok(output) = adapter.EnumOutputs(list.len() as u32) {
+            let d = output.GetDesc()?.DesktopCoordinates;
+            list.push(MonitorDesc {
+                width: (d.right - d.left) as u32,
+                height: (d.bottom - d.top) as u32,
+                primary: d.left == 0 && d.top == 0,
+            });
+        }
+        Ok(list)
     }
 }
 
@@ -169,5 +213,17 @@ impl Capturer for DxgiCapturer {
             st.holding = false;
             Ok(CaptureEvent::Frame(GpuFrame { texture: out, size: st.size }))
         }
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::retry_monitor;
+
+    #[test]
+    fn unplugged_monitor_falls_back_to_the_first() {
+        assert_eq!(retry_monitor(1, 2), 1); // still there: keep waiting for it
+        assert_eq!(retry_monitor(1, 1), 0); // gone: the first monitor
+        assert_eq!(retry_monitor(0, 0), 0); // nothing at all (secure desktop): keep trying 0
     }
 }

@@ -11,3 +11,4 @@ config.local.toml
 *.db-journal
 *.pem
 featherdesk-server.toml
+dist/

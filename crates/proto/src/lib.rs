@@ -15,7 +15,7 @@ pub use code::*;
 pub use relay::*;
 pub use signal::*;
 
-pub const PROTOCOL_VERSION: u16 = 3;
+pub const PROTOCOL_VERSION: u16 = 4;
 pub const MAX_MESSAGE_LEN: usize = 8 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -35,6 +35,19 @@ pub enum Message {
     RestartingElevated,
     /// Controller → client, first after Hello: the client's one-time secret.
     Auth { secret: [u8; 16] },
+    /// Client → controller: the client's monitors, and which one is shown.
+    /// Sent when the session starts and whenever capture is reopened.
+    Monitors { list: Vec<MonitorInfo>, current: u8 },
+    /// Controller → client: show monitor `index` of the last `Monitors` list.
+    SelectMonitor { index: u8 },
+}
+
+/// One monitor of the client, in desktop pixels.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct MonitorInfo {
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]

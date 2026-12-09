@@ -6,6 +6,14 @@ fn all_messages() -> Vec<Message> {
         Message::VideoConfig { width: 1920, height: 1080 },
         Message::RequestKeyframe,
         Message::Bye { reason: "bye".into() },
+        Message::Monitors {
+            list: vec![
+                MonitorInfo { width: 1920, height: 1080, primary: true },
+                MonitorInfo { width: 1280, height: 1024, primary: false },
+            ],
+            current: 1,
+        },
+        Message::SelectMonitor { index: 1 },
     ]
 }
 
@@ -84,8 +92,8 @@ fn input_messages_roundtrip() {
 }
 
 #[test]
-fn protocol_version_is_3() {
-    assert_eq!(PROTOCOL_VERSION, 3);
+fn protocol_version_is_4() {
+    assert_eq!(PROTOCOL_VERSION, 4);
 }
 
 fn profile() -> Profile {

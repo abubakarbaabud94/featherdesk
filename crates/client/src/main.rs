@@ -1,3 +1,4 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! featherdesk-client: shares this screen with one controller.
 //!
 //! `featherdesk-client --server <host:port> --server-fingerprint <hex>`
@@ -15,18 +16,19 @@ mod reach;
 mod reconnect;
 mod request;
 mod signal;
+mod text;
 mod ui;
 
-use std::net::{SocketAddr, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use featherdesk_net::{Fingerprint, Peer, Session, SignalLink};
-use featherdesk_platform::windows::{D3DDevice, DxgiCapturer, Injector, MfEncoder, set_dpi_aware};
+use featherdesk_net::{Fingerprint, Peer, Session, SignalLink, builtin};
+use featherdesk_platform::windows::{D3DDevice, DxgiCapturer, Injector, MfEncoder, list_monitors, set_dpi_aware};
 use featherdesk_platform::{Capturer, Rect};
-use featherdesk_proto::{Message, Signal};
+use featherdesk_proto::{Message, MonitorInfo, Signal};
 use notice::BlockNotice;
 use pipeline::{Pipeline, PipelineOut};
 use rate::RateControl;
@@ -45,6 +47,29 @@ const ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
 /// capture thread whenever the screen is (re)opened.
 type MonitorRect = Arc<Mutex<Option<Rect>>>;
 
+/// The client's monitors and the index shown, as sent to the controller.
+type MonitorList = (Vec<MonitorInfo>, u8);
+
+/// At most this many monitors are offered to the controller.
+pub const MAX_MONITORS: usize = 8;
+
+/// `Wants::monitor` when no other monitor was asked for.
+const NO_MONITOR_CHANGE: u32 = u32::MAX;
+
+/// What the controller asked of the capture thread.
+struct Wants {
+    /// A keyframe.
+    key: AtomicBool,
+    /// Another monitor (`NO_MONITOR_CHANGE` if none).
+    monitor: AtomicU32,
+}
+
+impl Default for Wants {
+    fn default() -> Wants {
+        Wants { key: AtomicBool::new(false), monitor: AtomicU32::new(NO_MONITOR_CHANGE) }
+    }
+}
+
 /// Window thread → session thread.
 enum UiCommand {
     Stop,
@@ -56,17 +81,37 @@ enum UiCommand {
     Report,
 }
 
+/// Marks an error the window already showed (the end-of-session notice).
+#[derive(Debug)]
+struct Shown;
+
+impl std::fmt::Display for Shown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("shown in the window")
+    }
+}
+
+/// Whether `main` still has to show `e` in a message box.
+fn needs_box(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Shown>().is_none()
+}
+
 struct Args {
-    server: SocketAddr,
+    /// `host:port`, looked up on each connect.
+    server: String,
     fingerprint: Fingerprint,
     /// Carry everything over TCP, as when UDP is blocked (tests).
     force_tcp: bool,
 }
 
 fn main() {
+    featherdesk_platform::windows::attach_parent_console();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     if let Err(e) = run() {
         eprintln!("featherdesk-client: {e:#}");
+        if needs_box(&e) {
+            featherdesk_platform::windows::error_box(&format!("{e:#}"));
+        }
         std::process::exit(1);
     }
 }
@@ -83,19 +128,16 @@ fn parse_args() -> Result<Args> {
             "--server-fingerprint" => fingerprint = Some(args.next().context("--server-fingerprint needs <64 hex>")?),
             "--force-tcp" => force_tcp = true,
             "-h" | "--help" => {
-                println!("{USAGE}");
+                println!("{USAGE}{}", builtin::usage_note());
                 std::process::exit(0);
             }
             other => bail!("unknown argument: {other}\n{USAGE}"),
         }
     }
-    let server = server.with_context(|| format!("--server is required\n{USAGE}"))?;
-    let fingerprint = fingerprint.with_context(|| format!("--server-fingerprint is required\n{USAGE}"))?;
-    let server = server
-        .to_socket_addrs()
-        .with_context(|| format!("bad server address: {server}"))?
-        .next()
-        .with_context(|| format!("no address for {server}"))?;
+    let no_server = || text::tr(text::lang(), text::T::NoServer);
+    let server = builtin::pick(server, builtin::SERVER).with_context(no_server)?;
+    let fingerprint = builtin::pick(fingerprint, builtin::SERVER_FINGERPRINT).with_context(no_server)?;
+    anyhow::ensure!(builtin::valid_address(&server), "bad server address: {server} (expected host:port)");
     let fingerprint = fingerprint.parse().context("bad --server-fingerprint")?;
     Ok(Args { server, fingerprint, force_tcp })
 }
@@ -117,9 +159,11 @@ fn run() -> Result<()> {
                 .build()
                 .map_err(anyhow::Error::from)
                 .and_then(|rt| rt.block_on(serve(args, cmd_rx, UiHandle(win))));
-            *ended.lock().unwrap() = notice::end_notice(&result);
+            let notice = notice::end_notice(text::lang(), &result);
+            let shown = notice.is_some();
+            *ended.lock().unwrap() = notice;
             ui::post(win, WM_ENDED, 0);
-            result
+            if shown { result.map_err(|e| e.context(Shown)) } else { result }
         })
     };
 
@@ -154,7 +198,7 @@ fn run() -> Result<()> {
             match elevate::relaunch_elevated(&args) {
                 Ok(true) => {
                     ui::hide_restart();
-                    ui::show_status("Restarting as administrator…");
+                    ui::show_status(text::tr(text::lang(), text::T::Restarting));
                     let _ = cmd_tx.send(UiCommand::Restarting);
                 }
                 Ok(false) => {} // the user said No
@@ -193,7 +237,7 @@ async fn serve(args: Args, mut cmds: mpsc::UnboundedReceiver<UiCommand>, ui: UiH
         // sees is then the one the controller can reach the session at.
         // Without UDP, a TCP tunnel to the server instead.
         let reached = tokio::select! {
-            r = Peer::reach(args.server, args.fingerprint, args.force_tcp) => r,
+            r = reach(&args) => r,
             _ = quit_requested(&mut cmds) => return Ok(()),
             _ = tokio::signal::ctrl_c() => return Ok(()),
         };
@@ -211,9 +255,9 @@ async fn serve(args: Args, mut cmds: mpsc::UnboundedReceiver<UiCommand>, ui: UiH
                     Flow::Lost => log::warn!("lost the server link"),
                 }
             }
-            Err(e) => log::warn!("cannot reach the server: {e}"),
+            Err(e) => log::warn!("cannot reach the server: {e:#}"),
         }
-        ui.update(Update::Status("Can't reach the server, retrying…".into()));
+        ui.update(Update::Status(text::tr(text::lang(), text::T::Retrying).into()));
         let wait = reconnect::delay(attempt);
         attempt = attempt.saturating_add(1);
         tokio::select! {
@@ -222,6 +266,13 @@ async fn serve(args: Args, mut cmds: mpsc::UnboundedReceiver<UiCommand>, ui: UiH
             _ = tokio::signal::ctrl_c() => return Ok(()),
         }
     }
+}
+
+/// Looks the server up (again on every attempt, so a network that comes up
+/// late or a changed address is picked up) and links to it.
+async fn reach(args: &Args) -> Result<(Peer, SignalLink)> {
+    let addr = builtin::resolve_v4(&args.server).with_context(|| format!("cannot look up {}", args.server))?;
+    Ok(Peer::reach(addr, args.fingerprint, args.force_tcp).await?)
 }
 
 /// How a server link ended without an error.
@@ -351,7 +402,7 @@ async fn session(
     if !send(link, Signal::Answer { req: a.req, allow: true, addrs }).await {
         return Ok(End::NoShow);
     }
-    ui.update(Update::Status(format!("Waiting for @{} to connect…", a.controller.login)));
+    ui.update(Update::Status(text::waiting_for(text::lang(), &a.controller.login)));
 
     let deadline = tokio::time::Instant::now() + ACCEPT_TIMEOUT;
     let accepted = if tunnel {
@@ -487,17 +538,18 @@ async fn share(
     ui.update(Update::Banner(a.controller.login.clone()));
 
     let stop = Arc::new(AtomicBool::new(false));
-    let want_key = Arc::new(AtomicBool::new(false));
+    let wants = Arc::new(Wants::default());
+    let (list_tx, mut monitors) = tokio::sync::watch::channel::<MonitorList>((Vec::new(), 0));
     // Capacity 2: a slow link drops frames here instead of queueing them.
     let (tx, mut rx) = mpsc::channel::<PipelineOut>(2);
     let monitor: MonitorRect = Arc::new(Mutex::new(None));
     let capture = {
-        let (stop, want_key, monitor) = (stop.clone(), want_key.clone(), monitor.clone());
-        std::thread::spawn(move || capture_loop(tx, stop, want_key, monitor))
+        let (stop, wants, monitor) = (stop.clone(), wants.clone(), monitor.clone());
+        std::thread::spawn(move || capture_loop(tx, stop, wants, list_tx, monitor))
     };
 
     let mut injector = Injector::new();
-    let result = stream(session, &mut rx, &want_key, &monitor, &mut injector, cmds).await;
+    let result = stream(session, &mut rx, &wants, &mut monitors, &monitor, &mut injector, cmds).await;
     // Whatever ended the session, nothing the controller held stays down.
     input::finish(&mut injector);
     stop.store(true, Ordering::SeqCst);
@@ -535,14 +587,36 @@ fn gone(e: featherdesk_net::NetError) -> End {
 async fn stream(
     session: &Session,
     rx: &mut mpsc::Receiver<PipelineOut>,
-    want_key: &AtomicBool,
+    wants: &Wants,
+    monitors: &mut tokio::sync::watch::Receiver<MonitorList>,
     monitor: &MonitorRect,
     injector: &mut Injector,
     cmds: &mut mpsc::UnboundedReceiver<UiCommand>,
 ) -> Result<End> {
     let mut notice = BlockNotice::new(BLOCK_NOTICE_EVERY);
+    // The list the controller knows (it may pick an index of it).
+    let mut known: MonitorList = monitors.borrow_and_update().clone();
+    if !known.0.is_empty() {
+        let (list, current) = known.clone();
+        if let Err(e) = session.send(&Message::Monitors { list, current }).await {
+            return Ok(gone(e));
+        }
+    }
+    let mut list_open = true;
     loop {
         tokio::select! {
+            changed = monitors.changed(), if list_open => {
+                if changed.is_err() {
+                    // The capture thread ended; `rx` reports why.
+                    list_open = false;
+                    continue;
+                }
+                known = monitors.borrow_and_update().clone();
+                let (list, current) = known.clone();
+                if let Err(e) = session.send(&Message::Monitors { list, current }).await {
+                    return Ok(gone(e));
+                }
+            }
             out = rx.recv() => {
                 let sent = match out {
                     Some(PipelineOut::Config(s)) => session.send(&Message::VideoConfig { width: s.width, height: s.height }).await,
@@ -555,7 +629,15 @@ async fn stream(
             }
             msg = session.recv() => match msg {
                 Err(e) => return Ok(gone(e)),
-                Ok(Some(Message::RequestKeyframe)) => want_key.store(true, Ordering::SeqCst),
+                Ok(Some(Message::RequestKeyframe)) => wants.key.store(true, Ordering::SeqCst),
+                Ok(Some(Message::SelectMonitor { index })) => {
+                    if usize::from(index) < known.0.len() {
+                        log::info!("controller asked for monitor {}", index + 1);
+                        wants.monitor.store(u32::from(index), Ordering::SeqCst);
+                    } else {
+                        log::debug!("controller asked for monitor {}, which is not in the list", index + 1);
+                    }
+                }
                 Ok(Some(Message::Input(ev))) => {
                     let m = *monitor.lock().unwrap();
                     if let Some(reply) = input::apply(injector, &ev, m, &mut notice, Instant::now()) {
@@ -586,35 +668,96 @@ async fn stream(
     }
 }
 
+/// The monitors of `device`, cut to `MAX_MONITORS`, with `current` marked.
+fn monitor_list(device: &D3DDevice, current: u32) -> MonitorList {
+    let list = list_monitors(device).unwrap_or_else(|e| {
+        log::warn!("cannot list the monitors: {e}");
+        Vec::new()
+    });
+    let list = list.into_iter().take(MAX_MONITORS).map(|m| MonitorInfo { width: m.width, height: m.height, primary: m.primary });
+    (list.collect(), current as u8)
+}
+
+/// Capture of monitor `index` and an encoder for its size.
+fn open_pipeline(device: &D3DDevice, index: u32, bps: u32, allow_hw: bool) -> Result<Pipeline<DxgiCapturer, MfEncoder>> {
+    let capturer = DxgiCapturer::new(device, index).context("cannot capture the screen")?;
+    let encoder = MfEncoder::new(device, capturer.size(), bps, allow_hw)?;
+    log::info!("capturing monitor {} at {:?} with {:?} encoder", index + 1, capturer.size(), encoder.kind());
+    Ok(Pipeline::new(capturer, encoder))
+}
+
+/// Opens monitor `want`, else `current` again. While neither opens (the
+/// desktop is away: UAC prompt, lock screen) keeps trying `current` every
+/// `every`, as capture does, instead of ending the session. None on `stop`.
+fn reopen<T>(want: u32, current: u32, stop: &AtomicBool, every: Duration, mut open: impl FnMut(u32) -> Result<T>) -> Option<(T, u32)> {
+    match open(want) {
+        Ok(p) => return Some((p, want)),
+        Err(e) => log::warn!("could not open monitor {}: {e:#}", want + 1),
+    }
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return None;
+        }
+        match open(current) {
+            Ok(p) => return Some((p, current)),
+            Err(e) => log::debug!("monitor {} not available yet: {e:#}", current + 1),
+        }
+        std::thread::sleep(every);
+    }
+}
+
 /// Runs on its own thread: COM, D3D and Media Foundation objects live here.
 fn capture_loop(
     tx: mpsc::Sender<PipelineOut>,
     stop: Arc<AtomicBool>,
-    want_key: Arc<AtomicBool>,
+    wants: Arc<Wants>,
+    list_tx: tokio::sync::watch::Sender<MonitorList>,
     monitor: MonitorRect,
 ) -> Result<()> {
     let allow_hw = std::env::var_os("FEATHERDESK_NO_HW").is_none();
     let device = D3DDevice::new()?;
-    let capturer = DxgiCapturer::new(&device, 0).context("cannot capture the screen")?;
+    let mut current = 0u32;
+    let _ = list_tx.send(monitor_list(&device, current));
     let mut rate = RateControl::new(rate::MAX_BPS);
-    let encoder = MfEncoder::new(&device, capturer.size(), rate::MAX_BPS, allow_hw)?;
-    log::info!("capturing {:?} with {:?} encoder", capturer.size(), encoder.kind());
-    let mut pipeline = Pipeline::new(capturer, encoder);
+    let mut pipeline = open_pipeline(&device, current, rate::MAX_BPS, allow_hw)?;
     let start = Instant::now();
     let mut next_tick = Instant::now();
     // Frames sent and dropped (send queue full) in the current second.
     let (mut sent, mut dropped, mut second) = (0u32, 0u32, Instant::now());
 
     while !stop.load(Ordering::SeqCst) {
-        if want_key.swap(false, Ordering::SeqCst) {
+        let want = wants.monitor.swap(NO_MONITOR_CHANGE, Ordering::SeqCst);
+        if want != NO_MONITOR_CHANGE && want != current {
+            // The old pipeline goes first: two hardware encoders at once cost ~45 MB more.
+            drop(pipeline);
+            let bps = rate.bps();
+            match reopen(want, current, &stop, Duration::from_millis(500), |i| open_pipeline(&device, i, bps, allow_hw)) {
+                Some((p, now)) => (pipeline, current) = (p, now),
+                None => break,
+            }
+            let _ = list_tx.send(monitor_list(&device, current));
+        }
+        if wants.key.swap(false, Ordering::SeqCst) {
             pipeline.request_keyframe();
         }
         let wait = next_tick.saturating_duration_since(Instant::now()).as_millis().max(1) as u32;
         let ts = start.elapsed().as_micros() as u64;
         match pipeline.step(wait, ts)? {
             Some(cfg @ PipelineOut::Config(_)) => {
-                // A new size means the screen was (re)opened: it may have moved.
+                // A new size means the screen was (re)opened: it may have moved,
+                // or be another monitor (the one shown was unplugged).
                 *monitor.lock().unwrap() = pipeline.capturer().desktop_rect();
+                if pipeline.capturer().monitor() != current {
+                    current = pipeline.capturer().monitor();
+                }
+                let list = monitor_list(&device, current);
+                list_tx.send_if_modified(|old| {
+                    let changed = *old != list;
+                    if changed {
+                        *old = list;
+                    }
+                    changed
+                });
                 // Never dropped: the controller must know the size.
                 if tx.blocking_send(cfg).is_err() {
                     break;
@@ -646,6 +789,55 @@ fn capture_loop(
         next_tick = next_tick.max(now) + FRAME_INTERVAL;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod fix_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    fn opener<'a>(fail: &'static [u32], calls: &'a RefCell<Vec<u32>>, fails_left: &'a RefCell<u32>) -> impl FnMut(u32) -> Result<u32> + 'a {
+        move |i| {
+            calls.borrow_mut().push(i);
+            if fail.contains(&i) || *fails_left.borrow() > 0 {
+                let mut n = fails_left.borrow_mut();
+                *n = n.saturating_sub(1);
+                anyhow::bail!("monitor {i} unavailable")
+            }
+            Ok(i)
+        }
+    }
+
+    #[test]
+    fn switch_opens_the_wanted_monitor() {
+        let (calls, left) = (RefCell::new(vec![]), RefCell::new(0));
+        let stop = AtomicBool::new(false);
+        assert_eq!(reopen(1, 0, &stop, Duration::ZERO, opener(&[], &calls, &left)), Some((1, 1)));
+        assert_eq!(*calls.borrow(), vec![1]);
+    }
+
+    #[test]
+    fn switch_waits_for_the_desktop() {
+        // The wanted monitor and then the current one fail twice (UAC prompt):
+        // keep trying the current one instead of ending the session.
+        let (calls, left) = (RefCell::new(vec![]), RefCell::new(3));
+        let stop = AtomicBool::new(false);
+        assert_eq!(reopen(1, 0, &stop, Duration::ZERO, opener(&[], &calls, &left)), Some((0, 0)));
+        assert_eq!(*calls.borrow(), vec![1, 0, 0, 0]);
+    }
+
+    #[test]
+    fn switch_gives_up_on_stop() {
+        let (calls, left) = (RefCell::new(vec![]), RefCell::new(0));
+        let stop = AtomicBool::new(true);
+        assert_eq!(reopen(1, 0, &stop, Duration::ZERO, opener(&[0, 1], &calls, &left)), None);
+    }
+
+    #[test]
+    fn an_error_the_window_showed_gets_no_second_box() {
+        assert!(needs_box(&anyhow::anyhow!("bad --server-fingerprint")));
+        assert!(!needs_box(&anyhow::anyhow!("capture stopped").context(Shown)));
+    }
 }
 
 #[cfg(test)]
@@ -681,17 +873,81 @@ mod stream_tests {
                 }
             }
         });
-        let (want_key, monitor) = (AtomicBool::new(false), Arc::new(Mutex::new(None)));
+        let (wants, monitor) = (Wants::default(), Arc::new(Mutex::new(None)));
+        let (_list_tx, mut monitors) = tokio::sync::watch::channel::<MonitorList>((Vec::new(), 0));
         let mut injector = Injector::new();
         let (_cmd_tx, mut cmds) = mpsc::unbounded_channel();
         let end = tokio::time::timeout(
             Duration::from_secs(10),
-            stream(&session, &mut rx, &want_key, &monitor, &mut injector, &mut cmds),
+            stream(&session, &mut rx, &wants, &mut monitors, &monitor, &mut injector, &mut cmds),
         )
         .await
         .expect("stream did not end");
         assert!(matches!(end, Ok(End::Done)), "got {:?}", end.map(|_| ()));
         feeder.abort();
         let _ = controller.await;
+    }
+
+    fn two_monitors() -> MonitorList {
+        let m = |width, height, primary| MonitorInfo { width, height, primary };
+        (vec![m(1920, 1080, true), m(1280, 1024, false)], 0)
+    }
+
+    /// Runs `stream` against a controller that sends `script`, then a
+    /// keyframe request, then Bye once the keyframe request arrived. Returns
+    /// the first control message the controller got, and the wants.
+    async fn run_with(script: Vec<Message>) -> (Message, Wants) {
+        let id = Identity::generate();
+        let listener = Listener::bind("127.0.0.1:0".parse().unwrap(), &id).unwrap();
+        let (addr, fp) = (listener.local_addr(), id.fingerprint());
+        let controller = tokio::spawn(async move {
+            let s = connect(addr, fp).await.unwrap();
+            let first = s.recv().await.unwrap().expect("a message");
+            for m in script {
+                s.send(&m).await.unwrap();
+            }
+            s.send(&Message::RequestKeyframe).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let _ = s.send(&Message::Bye { reason: "controller closed".into() }).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            s.close("bye");
+            first
+        });
+        let session = listener.accept().await.unwrap();
+        let (_tx, mut rx) = mpsc::channel::<PipelineOut>(2);
+        let (_list_tx, mut monitors) = tokio::sync::watch::channel(two_monitors());
+        let wants = Wants::default();
+        let monitor = Arc::new(Mutex::new(None));
+        let mut injector = Injector::new();
+        let (_cmd_tx, mut cmds) = mpsc::unbounded_channel();
+        let end = tokio::time::timeout(
+            Duration::from_secs(10),
+            stream(&session, &mut rx, &wants, &mut monitors, &monitor, &mut injector, &mut cmds),
+        )
+        .await
+        .expect("stream did not end");
+        assert!(matches!(end, Ok(End::Done)), "got {:?}", end.map(|_| ()));
+        (controller.await.unwrap(), wants)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn monitor_list_sent_at_start() {
+        let (first, _) = run_with(vec![]).await;
+        let (list, current) = two_monitors();
+        assert_eq!(first, Message::Monitors { list, current });
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn select_monitor_reaches_capture() {
+        let (_, wants) = run_with(vec![Message::SelectMonitor { index: 1 }]).await;
+        assert_eq!(wants.monitor.load(Ordering::SeqCst), 1);
+        assert!(wants.key.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn select_out_of_range_is_ignored() {
+        let (_, wants) = run_with(vec![Message::SelectMonitor { index: 5 }]).await;
+        assert_eq!(wants.monitor.load(Ordering::SeqCst), NO_MONITOR_CHANGE);
+        assert!(wants.key.load(Ordering::SeqCst), "the session went on");
     }
 }

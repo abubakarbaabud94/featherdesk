@@ -1,6 +1,7 @@
 //! featherdesk transport: QUIC sessions where the controller pins the client's
 //! self-signed certificate by SHA-256 fingerprint.
 
+pub mod builtin;
 mod framed;
 mod identity;
 mod pake;

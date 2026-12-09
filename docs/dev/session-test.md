@@ -8,7 +8,13 @@
 .\scripts\e2e-relay.ps1     # Plan 4: a session through the server's UDP relay (4 checks)
 .\scripts\e2e-tcp.ps1       # Plan 5: sessions through the server's TCP relay (8 checks)
 .\scripts\e2e-admin.ps1     # Plan 6: the log, reports and blocks via the admin CLI (4 checks)
+.\scripts\mem-check.ps1     # Plan 7: every process against the memory targets (5 rows)
+.\scripts\release.ps1 -Server <host:port> -Fingerprint <64 hex>   # Plan 7: dist\ zip
 ```
+
+`mem-check.ps1` measures, 15 s each with `measure-mem.ps1`: the server, the client and
+the controller idle (code shown, start window signed in), then the client and the
+controller during a session. It prints PASS/FAIL against the design's targets.
 
 `e2e-admin.ps1` checks:
 
@@ -102,6 +108,20 @@ Plan 6, 2026-12-09, same PC and method (server with `tcp_fallback = true` and th
 | `featherdesk-server` | idle, relay and TCP bound | 1.1 MB | 15 MB |
 | `featherdesk-server` | relaying a TCP session | 1.5–1.6 MB | — |
 
+Plan 7, 2026-12-09, same PC (one 1920×1200 monitor, captured at 1728×1080), measured by
+`scripts\mem-check.ps1` with release builds that have no console window:
+
+| Process | State | Measured | Target |
+|---|---|---|---|
+| `featherdesk-server` | idle, one client and one controller | 1.3 MB | 15 MB |
+| `featherdesk-client` | code shown | 2.2 MB | 10 MB |
+| `featherdesk` | start window, signed in | 2.3 MB | 15 MB |
+| `featherdesk-client` | in a session | 86.0 MB | 90 MB |
+| `featherdesk` | in a session | 69.4 MB | 80 MB |
+
+Plan 7 exe sizes (`scripts\release.ps1`, server built in): `featherdesk-client.exe`
+2,620 KB (target ≤ 5 MB), `featherdesk.exe` 2,383 KB, `featherdesk-server.exe` 5,306 KB.
+
 Plan 5 exe sizes: `featherdesk-client.exe` 2,478 KB, `featherdesk.exe` 2,281 KB,
 `featherdesk-server.exe` 5,222 KB (real GitHub; 4,092 KB built with `fake-github`).
 
@@ -134,3 +154,14 @@ These need a person (and for the first one, the owner's GitHub OAuth app):
    administrator — ask for the new code." and closes.
 6. **Server gone.** Stop the server while the client waits: "Can't reach the server,
    retrying…"; start it again: a new code within about 8 s.
+7. **Monitor picker** (needs two monitors). During a session, open the controller's
+   window menu (the icon at the top left): it lists "Monitor 1: …×… (main)" and
+   "Monitor 2: …", with a check on the one shown. Pick Monitor 2: within 2 s the view
+   shows it, the window keeps its aspect ratio, a click lands on monitor 2 and the check
+   moves. Pick Monitor 1 to come back. With one monitor the menu lists none. *Not yet
+   done: the development PC has one monitor.*
+8. **Double-click.** Double-click a `featherdesk-client.exe` built without a server
+   (`cargo build --release`): no console window, and a message box says the copy has no
+   server set. One from `scripts\release.ps1` shows a code straight away.
+9. **Indonesian.** Start the client with `FEATHERDESK_LANG=id`: the code window, the
+   request dialog and the session banner are in Indonesian, with no text cut off.

@@ -10,6 +10,7 @@ mod elevate;
 mod input;
 mod notice;
 mod pipeline;
+mod rate;
 mod reach;
 mod reconnect;
 mod request;
@@ -28,13 +29,13 @@ use featherdesk_platform::{Capturer, Rect};
 use featherdesk_proto::{Message, Signal};
 use notice::BlockNotice;
 use pipeline::{Pipeline, PipelineOut};
+use rate::RateControl;
 use request::Choice;
 use signal::{Action, Approved, ClientState};
 use tokio::sync::mpsc;
 use ui::{SendHwnd, UiEvent, UiHandle, Update, WM_ENDED};
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
-const BITRATE: u32 = 4_000_000;
 /// At most one "input blocked" notice per this long.
 const BLOCK_NOTICE_EVERY: Duration = Duration::from_secs(1);
 /// How long the controller has to connect after Allow.
@@ -595,11 +596,14 @@ fn capture_loop(
     let allow_hw = std::env::var_os("FEATHERDESK_NO_HW").is_none();
     let device = D3DDevice::new()?;
     let capturer = DxgiCapturer::new(&device, 0).context("cannot capture the screen")?;
-    let encoder = MfEncoder::new(&device, capturer.size(), BITRATE, allow_hw)?;
+    let mut rate = RateControl::new(rate::MAX_BPS);
+    let encoder = MfEncoder::new(&device, capturer.size(), rate::MAX_BPS, allow_hw)?;
     log::info!("capturing {:?} with {:?} encoder", capturer.size(), encoder.kind());
     let mut pipeline = Pipeline::new(capturer, encoder);
     let start = Instant::now();
     let mut next_tick = Instant::now();
+    // Frames sent and dropped (send queue full) in the current second.
+    let (mut sent, mut dropped, mut second) = (0u32, 0u32, Instant::now());
 
     while !stop.load(Ordering::SeqCst) {
         if want_key.swap(false, Ordering::SeqCst) {
@@ -617,11 +621,23 @@ fn capture_loop(
                 }
             }
             Some(frame @ PipelineOut::Frame(_)) => match tx.try_send(frame) {
-                Ok(()) => {}
-                Err(mpsc::error::TrySendError::Full(_)) => pipeline.request_keyframe(),
+                Ok(()) => sent += 1,
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    dropped += 1;
+                    pipeline.request_keyframe();
+                }
                 Err(mpsc::error::TrySendError::Closed(_)) => break,
             },
             None => {}
+        }
+        if second.elapsed() >= Duration::from_secs(1) {
+            if let Some(bps) = rate.on_second(sent, dropped) {
+                log::info!("bitrate {} kbps", bps / 1000);
+                if let Err(e) = pipeline.encoder_mut().set_bitrate(bps) {
+                    log::warn!("could not change the bitrate: {e}");
+                }
+            }
+            (sent, dropped, second) = (0, 0, Instant::now());
         }
         let now = Instant::now();
         if next_tick > now {

@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail};
 use featherdesk_net::{Identity, SignalListener};
 use featherdesk_server::config::Config;
 use featherdesk_server::github::GitHub;
+use featherdesk_server::relay::Relay;
 use featherdesk_server::rendezvous::serve_on;
 use featherdesk_server::store::Store;
 
@@ -58,8 +59,16 @@ fn run() -> Result<()> {
         let listener = SignalListener::bind(cfg.listen, &id).with_context(|| format!("cannot listen on {}", cfg.listen))?;
         println!("fingerprint: {}", id.fingerprint());
         println!("listening on {}", listener.local_addr());
+        let relay = match cfg.relay_listen {
+            Some(addr) => {
+                let relay = Relay::bind(addr).await.with_context(|| format!("cannot open the relay on {addr}"))?;
+                println!("relay on {}", relay.local_addr());
+                Some(relay)
+            }
+            None => None,
+        };
         tokio::select! {
-            _ = serve_on(listener, gh, store) => {}
+            _ = serve_on(listener, gh, store, relay) => {}
             _ = tokio::signal::ctrl_c() => log::info!("stopping"),
         }
         Ok(())

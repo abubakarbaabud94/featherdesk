@@ -5,14 +5,16 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use featherdesk_net::{NetError, SignalLink, SignalListener};
-use featherdesk_proto::{GoneReason, Profile, Signal, is_valid_id};
+use featherdesk_proto::{GoneReason, MAX_CANDIDATES, Profile, RelayTicket, Signal, is_valid_id};
 use ring::rand::{SecureRandom, SystemRandom};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::github::GitHub;
 use crate::login;
+use crate::relay::{Relay, Usage};
 use crate::store::Store;
 
 type Tx = UnboundedSender<Signal>;
@@ -25,8 +27,10 @@ struct ClientEntry {
 
 #[derive(PartialEq)]
 enum ReqState {
-    /// PAKE or Allow pending.
+    /// PAKE pending: the controller has not proved the code yet.
     Pending,
+    /// The controller's PAKE confirmation went to the client: Allow pending.
+    Confirmed,
     /// Allowed: a session may be running until `SessionOver`.
     Allowed,
 }
@@ -38,6 +42,11 @@ struct ReqEntry {
     github_id: u64,
     login: String,
     state: ReqState,
+    /// The controller's candidates: what it sent plus what the server saw.
+    controller_addrs: Vec<SocketAddr>,
+    /// The relay allocation, once allowed (if the server has a relay).
+    alloc: Option<u64>,
+    allowed_at: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -52,6 +61,35 @@ pub struct Registry {
     inner: Arc<Mutex<Inner>>,
     next_req: Arc<AtomicU64>,
     store: Arc<Mutex<Store>>,
+    relay: Option<Relay>,
+}
+
+/// Candidates worth sending: IPv4 only (Plan 4), no duplicates, at most
+/// `MAX_CANDIDATES`, always including `seen` (the address the server saw).
+fn candidates(addrs: Vec<SocketAddr>, seen: SocketAddr) -> Vec<SocketAddr> {
+    let mut out: Vec<SocketAddr> = Vec::with_capacity(MAX_CANDIDATES);
+    let room = if seen.is_ipv4() { MAX_CANDIDATES - 1 } else { MAX_CANDIDATES };
+    for a in addrs.into_iter().filter(SocketAddr::is_ipv4) {
+        if out.len() == room {
+            break;
+        }
+        if a != seen && !out.contains(&a) {
+            out.push(a);
+        }
+    }
+    if seen.is_ipv4() {
+        out.push(seen);
+    }
+    out
+}
+
+/// The metadata line logged when an allowed session ends (never content).
+pub fn session_summary(login: &str, client: u32, secs: u64, usage: Usage) -> String {
+    if usage.relayed {
+        format!("session @{login} → {client}: {secs} s, relay, {:.1} MB", usage.bytes as f64 / 1e6)
+    } else {
+        format!("session @{login} → {client}: {secs} s, direct")
+    }
 }
 
 fn random_id(taken: &HashMap<u32, ClientEntry>) -> u32 {
@@ -67,13 +105,21 @@ fn random_id(taken: &HashMap<u32, ClientEntry>) -> u32 {
 }
 
 impl Registry {
-    pub fn new(store: Arc<Mutex<Store>>) -> Registry {
-        Registry { inner: Arc::default(), next_req: Arc::new(AtomicU64::new(1)), store }
+    pub fn new(store: Arc<Mutex<Store>>, relay: Option<Relay>) -> Registry {
+        Registry { inner: Arc::default(), next_req: Arc::new(AtomicU64::new(1)), store, relay }
     }
 
-    /// Ends a request that has not been allowed yet, telling the controller.
-    fn drop_request(inner: &mut Inner, req: u64, to_controller: Option<Signal>) {
+    /// Ends a request, telling the controller `to_controller`. An allowed one
+    /// frees its relay allocation and logs the session's metadata.
+    fn drop_request(&self, inner: &mut Inner, req: u64, to_controller: Option<Signal>) {
         if let Some(r) = inner.requests.remove(&req) {
+            let usage = match (&self.relay, r.alloc) {
+                (Some(relay), Some(id)) => relay.release(id),
+                _ => Usage::default(),
+            };
+            if let Some(at) = r.allowed_at {
+                log::info!("{}", session_summary(&r.login, r.client_id, at.elapsed().as_secs(), usage));
+            }
             if let Some(c) = inner.clients.get_mut(&r.client_id) {
                 if c.busy == Some(req) {
                     c.busy = None;
@@ -100,9 +146,9 @@ impl Registry {
         if let Some(c) = inner.clients.remove(&id) {
             if let Some(req) = c.busy {
                 // After Allow the two are in their direct session: nothing to tell.
-                let pending = inner.requests.get(&req).is_some_and(|r| r.state == ReqState::Pending);
+                let pending = inner.requests.get(&req).is_some_and(|r| r.state != ReqState::Allowed);
                 let tell = pending.then_some(Signal::Gone { reason: GoneReason::Closed });
-                Registry::drop_request(inner, req, tell);
+                self.drop_request(inner, req, tell);
             }
         }
     }
@@ -132,24 +178,33 @@ impl Registry {
             }
             Signal::Abandon { .. } => {
                 log::info!("controller @{} → {id}: wrong code", inner.requests[&req].login);
-                Registry::drop_request(&mut inner, req, Some(Signal::Gone { reason: GoneReason::WrongCode }));
+                self.drop_request(&mut inner, req, Some(Signal::Gone { reason: GoneReason::WrongCode }));
             }
-            Signal::Answer { allow: true, mut addrs, .. } => {
-                // Add the address the server sees, on the port the client listens on.
-                if let Some(port) = addrs.first().map(|a| a.port()) {
-                    let seen = SocketAddr::new(client_addr.ip(), port);
-                    if !addrs.contains(&seen) {
-                        addrs.push(seen);
-                    }
-                }
+            // Only once, and only after the controller proved the code: before
+            // that nobody gets an address or a relay ticket.
+            Signal::Answer { allow: true, .. } if inner.requests[&req].state != ReqState::Confirmed => {
+                log::debug!("client {id}: Allow out of turn for request {req}");
+            }
+            Signal::Answer { allow: true, addrs, .. } => {
+                // The client's session uses the socket of its link to us, so
+                // the address we see is its outside address for the session.
+                let addrs = candidates(addrs, client_addr);
+                let alloc = self.relay.as_ref().map(|relay| (relay.allocate(), relay.local_addr().port()));
                 let r = inner.requests.get_mut(&req).expect("checked above");
                 r.state = ReqState::Allowed;
+                r.allowed_at = Some(Instant::now());
+                r.alloc = alloc.map(|(a, _)| a.id);
                 log::info!("controller @{} → {id}: allowed", r.login);
-                let _ = r.controller.send(Signal::Allowed { addrs });
+                let ticket = |token| alloc.map(|(_, port)| RelayTicket { port, token });
+                let _ = r.controller.send(Signal::Allowed { addrs, relay: ticket(alloc.map(|(a, _)| a.controller).unwrap_or_default()) });
+                let punch = Signal::Punch { req, addrs: r.controller_addrs.clone(), relay: ticket(alloc.map(|(a, _)| a.client).unwrap_or_default()) };
+                if let Some(c) = inner.clients.get(&id) {
+                    let _ = c.tx.send(punch);
+                }
             }
             Signal::Answer { allow: false, .. } => {
                 log::info!("controller @{} → {id}: denied", inner.requests[&req].login);
-                Registry::drop_request(&mut inner, req, Some(Signal::Denied));
+                self.drop_request(&mut inner, req, Some(Signal::Denied));
             }
             Signal::Report { .. } => {
                 let r = &inner.requests[&req];
@@ -157,15 +212,24 @@ impl Registry {
                 if let Err(e) = self.store.lock().unwrap().add_report(r.github_id, r.client_ip) {
                     log::warn!("storing a report: {e:#}");
                 }
-                Registry::drop_request(&mut inner, req, Some(Signal::Denied));
+                self.drop_request(&mut inner, req, Some(Signal::Denied));
             }
-            Signal::SessionOver { .. } => Registry::drop_request(&mut inner, req, None),
+            Signal::SessionOver { .. } => self.drop_request(&mut inner, req, None),
             _ => unreachable!("filtered above"),
         }
     }
 
     /// `Connect` from a logged-in controller. Returns the new request.
-    fn connect(&self, id: u32, pake: Vec<u8>, ctl: &Tx, profile: &Profile, client_ip_of: impl Fn(u32) -> Option<IpAddr>) -> Option<u64> {
+    #[allow(clippy::too_many_arguments)]
+    fn connect(
+        &self,
+        id: u32,
+        pake: Vec<u8>,
+        controller_addrs: Vec<SocketAddr>,
+        ctl: &Tx,
+        profile: &Profile,
+        client_ip_of: impl Fn(u32) -> Option<IpAddr>,
+    ) -> Option<u64> {
         let mut inner = self.inner.lock().unwrap();
         let Some(client) = inner.clients.get_mut(&id) else {
             let _ = ctl.send(Signal::NoSuchCode);
@@ -182,29 +246,44 @@ impl Registry {
         let client_ip = client_ip_of(id).unwrap_or(IpAddr::from([0, 0, 0, 0]));
         inner.requests.insert(
             req,
-            ReqEntry { client_id: id, client_ip, controller: ctl.clone(), github_id: profile.github_id, login: profile.login.clone(), state: ReqState::Pending },
+            ReqEntry {
+                client_id: id,
+                client_ip,
+                controller: ctl.clone(),
+                github_id: profile.github_id,
+                login: profile.login.clone(),
+                state: ReqState::Pending,
+                controller_addrs,
+                alloc: None,
+                allowed_at: None,
+            },
         );
         Some(req)
     }
 
-    fn to_client(&self, req: u64, m: impl FnOnce(u64) -> Signal) {
-        let inner = self.inner.lock().unwrap();
-        if let Some(r) = inner.requests.get(&req) {
-            if let Some(c) = inner.clients.get(&r.client_id) {
-                let _ = c.tx.send(m(req));
-            }
+    /// Passes the controller's PAKE confirmation on; the client may now Allow.
+    fn confirm(&self, req: u64, confirm: [u8; 32]) {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(r) = inner.requests.get_mut(&req) else { return };
+        if r.state != ReqState::Pending {
+            return;
+        }
+        r.state = ReqState::Confirmed;
+        let client_id = r.client_id;
+        if let Some(c) = inner.clients.get(&client_id) {
+            let _ = c.tx.send(Signal::PakeConfirm { req, confirm });
         }
     }
 
     /// The controller cancelled or left: a request not yet allowed ends.
     fn controller_left(&self, req: u64) {
         let mut inner = self.inner.lock().unwrap();
-        if inner.requests.get(&req).is_some_and(|r| r.state == ReqState::Pending) {
+        if inner.requests.get(&req).is_some_and(|r| r.state != ReqState::Allowed) {
             let client_id = inner.requests[&req].client_id;
             if let Some(c) = inner.clients.get(&client_id) {
                 let _ = c.tx.send(Signal::Cancelled { req });
             }
-            Registry::drop_request(&mut inner, req, None);
+            self.drop_request(&mut inner, req, None);
         }
     }
 }
@@ -267,20 +346,21 @@ async fn client_task(link: SignalLink, reg: Registry, ips: ClientIps) {
 }
 
 async fn controller_task(link: SignalLink, profile: Profile, reg: Registry, ips: ClientIps) {
+    let seen = link.remote_addr();
     let (tx, mut rx) = unbounded_channel();
     let mut req: Option<u64> = None;
     loop {
         match next(&link, &mut rx).await {
-            Ok(Some(Signal::Connect { id, pake })) => {
+            Ok(Some(Signal::Connect { id, pake, addrs })) => {
                 if let Some(old) = req.take() {
                     reg.controller_left(old);
                 }
                 let lookup = |id| ips.0.lock().unwrap().get(&id).copied();
-                req = reg.connect(id, pake, &tx, &profile, lookup);
+                req = reg.connect(id, pake, candidates(addrs, seen), &tx, &profile, lookup);
             }
             Ok(Some(Signal::ControllerConfirm { confirm })) => {
                 if let Some(r) = req {
-                    reg.to_client(r, |req| Signal::PakeConfirm { req, confirm });
+                    reg.confirm(r, confirm);
                 }
             }
             Ok(Some(Signal::Cancel)) => {
@@ -301,8 +381,9 @@ async fn controller_task(link: SignalLink, profile: Profile, reg: Registry, ips:
 const FIRST_MESSAGE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Serves apps on `listener` until it closes.
-pub async fn serve_on(listener: SignalListener, gh: Arc<dyn GitHub>, store: Arc<Mutex<Store>>) {
-    let reg = Registry::new(store.clone());
+/// With `relay`, allowed sessions get relay tickets for when no direct path works.
+pub async fn serve_on(listener: SignalListener, gh: Arc<dyn GitHub>, store: Arc<Mutex<Store>>, relay: Option<Relay>) {
+    let reg = Registry::new(store.clone(), relay);
     let ips = ClientIps::default();
     loop {
         let incoming = match listener.incoming().await {

@@ -8,3 +8,6 @@ identity_file = "featherdesk-server.pem"
 database = "featherdesk.db"
 # Client id of your GitHub OAuth app with Device Flow enabled (not a secret).
 github_client_id = "<your OAuth app client id>"
+# UDP address of the relay, used when the two apps cannot reach each other
+# directly. Leave it out to offer no relay. Apps reach it at the server's IP.
+relay_listen = "127.0.0.1:47101"

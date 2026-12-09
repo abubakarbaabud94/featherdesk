@@ -5,7 +5,19 @@
 ```powershell
 .\scripts\e2e-session.ps1   # 8 checks, PASS/FAIL each
 .\scripts\e2e-input.ps1     # "hi" typed and Shift released, now through the server
+.\scripts\e2e-relay.ps1     # Plan 4: a session through the server's UDP relay (4 checks)
 ```
+
+`e2e-relay.ps1` runs the controller with `--force-relay` and checks:
+
+1. the controller logs `connected through the relay`;
+2. the session runs (`remote screen`);
+3. the server logs `session @fake-helper → <id>: … relay, <x> MB` with x > 0;
+4. the client shows a new code afterwards.
+
+The two other scripts now go direct over the shared socket (`connected directly to
+127.0.0.1:…`). Hole punching between two real networks is checked by hand:
+`docs/dev/nat-test.md`.
 
 Both build `featherdesk-server` with `--features fake-github` into `target\fake-github`
 (so it never replaces a real release build) and run it on `127.0.0.1:47100`. With that
@@ -39,7 +51,22 @@ Windows 11, one PC):
 | `featherdesk-client` | code shown | 2.3 MB | 10 MB |
 | `featherdesk` | start window, signed in | 2.3 MB | 15 MB |
 
-Release exe sizes: `featherdesk-server.exe` 5,069 KB (real GitHub; 3,933 KB built with
+Plan 4, 2026-12-08, same PC and method (server with the relay bound; the session is
+1728×1080 through the relay with `--force-relay`, 15 s):
+
+| Process | State | Measured | Limit |
+|---|---|---|---|
+| `featherdesk-server` | idle, relay bound | 1.3 MB | 15 MB |
+| `featherdesk-server` | relaying a session (49 MB in 97 s) | 1.3–1.4 MB | — |
+| `featherdesk-client` | code shown | 2.3 MB | 10 MB |
+| `featherdesk-client` | in a relayed session | 85.8 MB | 90 MB |
+| `featherdesk` | start window, signed in | 2.4 MB | 15 MB |
+| `featherdesk` | in a relayed session | 71.4 MB | 80 MB |
+
+Plan 4 exe sizes: `featherdesk-client.exe` 2,382 KB, `featherdesk.exe` 2,188 KB,
+`featherdesk-server.exe` (fake-github) 3,993 KB.
+
+Plan 3 release exe sizes: `featherdesk-server.exe` 5,069 KB (real GitHub; 3,933 KB built with
 `fake-github`), `featherdesk-client.exe` 2,359 KB, `featherdesk.exe` 2,166 KB.
 
 ## By hand

@@ -10,6 +10,7 @@ mod elevate;
 mod input;
 mod notice;
 mod pipeline;
+mod reach;
 mod reconnect;
 mod request;
 mod signal;
@@ -21,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use featherdesk_net::{Fingerprint, Listener, Session, SignalLink, connect_signal};
+use featherdesk_net::{Fingerprint, Peer, Session, SignalLink};
 use featherdesk_platform::windows::{D3DDevice, DxgiCapturer, Injector, MfEncoder, set_dpi_aware};
 use featherdesk_platform::{Capturer, Rect};
 use featherdesk_proto::{Message, Signal};
@@ -183,15 +184,18 @@ async fn serve(args: Args, mut cmds: mpsc::UnboundedReceiver<UiCommand>, ui: UiH
     let mut st = ClientState::new();
     let mut attempt = 0;
     loop {
+        // One socket for the link and the sessions: the address the server
+        // sees is then the one the controller can reach the session at.
+        let peer = Peer::bind(SocketAddr::from(([0, 0, 0, 0], 0)))?;
         let link = tokio::select! {
-            l = connect_signal(args.server, args.fingerprint) => l,
+            l = peer.signal(args.server, args.fingerprint) => l,
             _ = quit_requested(&mut cmds) => return Ok(()),
             _ = tokio::signal::ctrl_c() => return Ok(()),
         };
         match link {
             Ok(link) => {
                 attempt = 0;
-                let flow = run_link(&link, &mut st, &mut cmds, ui).await;
+                let flow = run_link(&peer, &link, &mut st, &mut cmds, ui).await;
                 // The server forgets this client's code and request with the link.
                 ui.update(Update::CloseRequest);
                 match flow? {
@@ -236,6 +240,7 @@ async fn send(link: &SignalLink, m: Signal) -> bool {
 
 /// One server link: register, show the code, answer requests, run sessions.
 async fn run_link(
+    peer: &Peer,
     link: &SignalLink,
     st: &mut ClientState,
     cmds: &mut mpsc::UnboundedReceiver<UiCommand>,
@@ -288,7 +293,7 @@ async fn run_link(
                         None => true,
                     },
                     Some(UiCommand::Answer { allow: true }) => match st.take_approved() {
-                        Some(a) => match session(link, st, a, cmds, ui).await? {
+                        Some(a) => match session(peer, link, st, a, cmds, ui).await? {
                             End::Stopped | End::Restarting => return Ok(Flow::Quit),
                             End::Done | End::Reported | End::NoShow => send(link, Signal::Register).await,
                         },
@@ -317,31 +322,28 @@ enum End {
     NoShow,
 }
 
-/// After Allow: listens, tells the server where, waits for the controller
-/// and shares the screen. The server hears how it ended.
+/// After Allow: accepts sessions on the link's socket, tells the server
+/// where, waits for the controller and shares the screen. The server hears
+/// how it ended.
 async fn session(
+    peer: &Peer,
     link: &SignalLink,
     st: &ClientState,
     a: Approved,
     cmds: &mut mpsc::UnboundedReceiver<UiCommand>,
     ui: UiHandle,
 ) -> Result<End> {
-    let listener = Listener::bind(SocketAddr::from(([0, 0, 0, 0], 0)), st.identity())?;
-    let port = listener.local_addr().port();
-    let mut addrs = Vec::new();
-    if let Some(ip) = link.local_ip() {
-        addrs.push(SocketAddr::new(ip, port));
-    }
-    let loopback = SocketAddr::from(([127, 0, 0, 1], port));
-    if !addrs.contains(&loopback) {
-        addrs.push(loopback);
-    }
+    peer.accept_sessions(st.identity())?;
+    let addrs = reach::candidates(link.local_ip(), peer.local_addr().port());
     if !send(link, Signal::Answer { req: a.req, allow: true, addrs }).await {
         return Ok(End::NoShow);
     }
     ui.update(Update::Status(format!("Waiting for @{} to connect…", a.controller.login)));
 
-    let end = match accept(&listener, &a, cmds).await {
+    let accepted = accept(peer, link, &a, cmds).await;
+    // One session at a time: refuse anyone else from now on.
+    peer.stop_sessions();
+    let end = match accepted {
         Ok(session) => share(&session, &a, cmds, ui).await,
         Err(end) => Ok(end),
     };
@@ -353,12 +355,26 @@ async fn session(
     end
 }
 
-/// Waits for the controller that knows the session key.
-async fn accept(listener: &Listener, a: &Approved, cmds: &mut mpsc::UnboundedReceiver<UiCommand>) -> Result<Session, End> {
-    let wait = tokio::time::timeout(ACCEPT_TIMEOUT, listener.accept_authorized(&a.keys.auth));
+/// Waits for the controller that knows the session key. Meanwhile, once the
+/// server sends the controller's candidates, punches towards them and binds
+/// to the relay.
+async fn accept(peer: &Peer, link: &SignalLink, a: &Approved, cmds: &mut mpsc::UnboundedReceiver<UiCommand>) -> Result<Session, End> {
+    let wait = tokio::time::timeout(ACCEPT_TIMEOUT, peer.accept_authorized(&a.keys.auth));
     tokio::pin!(wait);
+    // Stops punching and binding however the wait ends.
+    let mut reaching = reach::Reaching::default();
+    let mut link_open = true;
     loop {
         tokio::select! {
+            msg = link.recv(), if link_open => match msg {
+                Ok(Some(Signal::Punch { req, addrs, relay })) if req == a.req => {
+                    let relay = relay.map(|t| (SocketAddr::new(link.remote_addr().ip(), t.port), t.token));
+                    reaching.start(peer.clone(), addrs, relay);
+                }
+                Ok(Some(other)) => log::debug!("server: ignoring {other:?} while waiting"),
+                // Without the server the controller may still connect: keep waiting.
+                Ok(None) | Err(_) => link_open = false,
+            },
             r = &mut wait => {
                 return match r {
                     Ok(Ok(s)) => Ok(s),
@@ -544,7 +560,7 @@ fn capture_loop(
 #[cfg(test)]
 mod stream_tests {
     use super::*;
-    use featherdesk_net::{Identity, connect};
+    use featherdesk_net::{Identity, Listener, connect};
     use featherdesk_proto::VideoFrame;
 
     /// The controller closes while frames are in flight (it does not read

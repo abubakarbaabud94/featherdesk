@@ -21,6 +21,7 @@ public class Fd {
 "@
 
 $FdPort = 47100
+$FdRelayPort = 47101
 $FdRequestClass = "featherdesk.request"
 $FdAllow = 201; $FdDeny = 202; $FdReport = 203
 
@@ -40,6 +41,7 @@ listen = "127.0.0.1:$FdPort"
 identity_file = "$dir/server.pem"
 database = "$dir/server.db"
 github_client_id = "unused-with-fake-github"
+relay_listen = "127.0.0.1:$FdRelayPort"
 "@ | Set-Content -Path $toml -Encoding ascii
   Remove-Item "$Log\server.db" -ErrorAction SilentlyContinue
   $p = Start-Process "$Repo\target\fake-github\release\featherdesk-server.exe" -ArgumentList "--config", $toml `
@@ -76,13 +78,15 @@ function Wait-FdCode([string]$LogFile, [int]$Seen = 0, [int]$TimeoutS = 10) {
   $null
 }
 
-# Starts the controller with --code; its log goes to $Log\$Name.err.
-function Start-FdController([string]$Repo, [string]$Log, [string]$Fp, [string]$Code, [string]$Name = "controller") {
+# Starts the controller with --code (and any $Extra arguments, e.g. "--force-relay");
+# its log goes to $Log\$Name.err.
+function Start-FdController([string]$Repo, [string]$Log, [string]$Fp, [string]$Code, [string]$Name = "controller", [string[]]$Extra = @()) {
   $saved = $env:APPDATA
   $env:APPDATA = "$Log\appdata"
   New-Item -ItemType Directory -Force $env:APPDATA | Out-Null
   try {
-    Start-Process "$Repo\target\release\featherdesk.exe" -ArgumentList "--server", "127.0.0.1:$FdPort", "--server-fingerprint", $Fp, "--code", $Code `
+    $argv = @("--server", "127.0.0.1:$FdPort", "--server-fingerprint", $Fp, "--code", $Code) + $Extra
+    Start-Process "$Repo\target\release\featherdesk.exe" -ArgumentList $argv `
       -RedirectStandardOutput "$Log\$Name.out" -RedirectStandardError "$Log\$Name.err" -PassThru -NoNewWindow
   } finally { $env:APPDATA = $saved }
 }

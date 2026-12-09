@@ -1,19 +1,20 @@
 //! Asking a client to connect, by its session code, over the signal link.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
-use featherdesk_net::{ControllerPake, Fingerprint, Secret, Session, SignalLink, connect};
-use featherdesk_proto::{GoneReason, SessionCode, Signal};
+use anyhow::{Result, anyhow, bail};
+use featherdesk_net::{ControllerPake, Fingerprint, Peer, Secret, Session, SignalLink};
+use featherdesk_proto::{GoneReason, MAX_CANDIDATES, RelayTicket, SessionCode, Signal};
 
 #[derive(Debug)]
 pub enum Outcome {
-    /// The user clicked Allow: connect to `addrs`, pinned to `client_fp`,
-    /// and authenticate with `auth`.
+    /// The user clicked Allow: connect to `addrs` (or through the relay),
+    /// pinned to `client_fp`, and authenticate with `auth`.
     Allowed {
         addrs: Vec<SocketAddr>,
+        relay: Option<RelayTicket>,
         client_fp: Fingerprint,
         auth: Secret,
     },
@@ -24,12 +25,22 @@ pub enum Outcome {
     Gone(GoneReason),
 }
 
+/// This controller's local candidate: the address it reaches the server
+/// from, on its socket's port (the server adds the address it sees).
+fn own_candidates(link: &SignalLink) -> Vec<SocketAddr> {
+    match link.local_ip() {
+        Some(ip) if ip.is_ipv4() => vec![SocketAddr::new(ip, link.local_port())],
+        _ => vec![],
+    }
+}
+
 /// Sends the request for `code` and waits for the client's answer.
 pub async fn run(link: &SignalLink, code: SessionCode) -> Result<Outcome> {
     let (pake, msg) = ControllerPake::start(&code);
     link.send(&Signal::Connect {
         id: code.id,
         pake: msg,
+        addrs: own_candidates(link),
     })
     .await?;
     let mut pake = Some(pake);
@@ -62,12 +73,13 @@ pub async fn run(link: &SignalLink, code: SessionCode) -> Result<Outcome> {
                     }
                 }
             }
-            Signal::Allowed { addrs } => {
+            Signal::Allowed { addrs, relay } => {
                 let Some((client_fp, auth)) = proven else {
                     bail!("allowed before the code was checked")
                 };
                 return Ok(Outcome::Allowed {
                     addrs,
+                    relay,
                     client_fp,
                     auth,
                 });
@@ -85,29 +97,105 @@ pub async fn run(link: &SignalLink, code: SessionCode) -> Result<Outcome> {
     }
 }
 
-/// How long each of the client's addresses gets.
-const DIAL_TIMEOUT: Duration = Duration::from_secs(2);
+pub const DIRECT_WAIT: Duration = Duration::from_secs(3);
+pub const RELAY_WAIT: Duration = Duration::from_secs(5);
 
-/// Connects directly to the client: each address in turn, pinned to its
-/// certificate, then proves the session key.
-pub async fn dial(addrs: &[SocketAddr], client_fp: Fingerprint, auth: &Secret) -> Result<Session> {
-    let mut last = anyhow!("the client sent no address");
-    for &addr in addrs {
-        match tokio::time::timeout(DIAL_TIMEOUT, connect(addr, client_fp)).await {
-            Ok(Ok(session)) => {
-                session
-                    .authenticate(auth)
-                    .await
-                    .context("cannot authenticate to the client")?;
-                log::info!("connected to {addr}");
-                return Ok(session);
+/// How the session reached the client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Path {
+    Direct(SocketAddr),
+    Relay,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn establish(
+    peer: &Peer,
+    server_ip: IpAddr,
+    addrs: &[SocketAddr],
+    relay: Option<RelayTicket>,
+    client_fp: Fingerprint,
+    auth: &Secret,
+    force_relay: bool,
+    status: &dyn Fn(&str),
+) -> Result<(Session, Path)> {
+    if !force_relay && !addrs.is_empty() {
+        // Our first packets towards them open our side of the NAT.
+        peer.punch(addrs);
+        match tokio::time::timeout(DIRECT_WAIT, race(peer, addrs, client_fp, *auth)).await {
+            Ok(Ok((session, addr))) => {
+                log::info!("connected directly to {addr}");
+                return Ok((session, Path::Direct(addr)));
             }
-            Ok(Err(e)) => last = anyhow!("{addr}: {e}"),
-            Err(_) => last = anyhow!("{addr}: no answer within {} s", DIAL_TIMEOUT.as_secs()),
+            Ok(Err(e)) => log::info!("no direct path: {e:#}"),
+            Err(_) => log::info!("no direct path within {} s", DIRECT_WAIT.as_secs()),
         }
-        log::debug!("dial: {last}");
     }
-    Err(last.context("cannot reach the other computer"))
+    let Some(ticket) = relay else {
+        bail!("cannot reach the other computer, and the server offers no relay")
+    };
+    status("Connecting through the server\u{2026}");
+    let relay_addr = SocketAddr::new(server_ip, ticket.port);
+    let through = async {
+        let binding = async {
+            loop {
+                peer.relay_bind(relay_addr, &ticket.token);
+                tokio::time::sleep(RELAY_BIND_EVERY).await;
+            }
+        };
+        let connecting = async {
+            let session = peer.connect(relay_addr, client_fp).await?;
+            session.authenticate(auth).await?;
+            Ok::<_, anyhow::Error>(session)
+        };
+        tokio::select! {
+            // The bind goes out before the first handshake packet.
+            biased;
+            never = binding => never,
+            r = connecting => r,
+        }
+    };
+    match tokio::time::timeout(RELAY_WAIT, through).await {
+        Ok(Ok(session)) => {
+            log::info!("connected through the relay");
+            Ok((session, Path::Relay))
+        }
+        Ok(Err(e)) => Err(e.context("cannot reach the other computer, even through the server")),
+        Err(_) => bail!("cannot reach the other computer, even through the server"),
+    }
+}
+
+/// How often the controller (re)binds to the relay while connecting.
+const RELAY_BIND_EVERY: Duration = Duration::from_millis(200);
+
+/// Connects to every address at once; the first handshake that completes
+/// wins and the other attempts are dropped. Only the winner is then
+/// authenticated, so the client (which takes the first connection that
+/// proves the key) ends up on the same one.
+async fn race(
+    peer: &Peer,
+    addrs: &[SocketAddr],
+    client_fp: Fingerprint,
+    auth: Secret,
+) -> Result<(Session, SocketAddr)> {
+    let mut tries = tokio::task::JoinSet::new();
+    for &addr in addrs.iter().take(MAX_CANDIDATES) {
+        let peer = peer.clone();
+        tries.spawn(async move { peer.connect(addr, client_fp).await.map(|s| (s, addr)) });
+    }
+    let mut last = anyhow!("the client sent no address");
+    while let Some(done) = tries.join_next().await {
+        match done {
+            Ok(Ok((session, addr))) => {
+                drop(tries);
+                session.authenticate(&auth).await?;
+                return Ok((session, addr));
+            }
+            Ok(Err(e)) => last = anyhow!("{e}"),
+            Err(e) => last = anyhow!("{e}"),
+        }
+        log::debug!("direct: {last}");
+    }
+    Err(last)
 }
 
 #[cfg(test)]
@@ -115,10 +203,14 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
+    use featherdesk_net::Peer;
     use featherdesk_net::{Identity, SignalListener, client_respond, connect_signal};
+    use featherdesk_proto::{Message, RelayTicket};
     use featherdesk_server::github::FakeGitHub;
+    use featherdesk_server::relay::Relay;
     use featherdesk_server::rendezvous::serve_on;
     use featherdesk_server::store::Store;
+    use std::time::Instant;
 
     const SECRET: [u8; 4] = *b"K7QX";
 
@@ -170,6 +262,7 @@ mod tests {
             listener,
             Arc::new(FakeGitHub),
             Arc::new(Mutex::new(Store::open_in_memory().unwrap())),
+            None,
         ));
 
         let ctl = connect_signal(addr, sfp).await.unwrap();
@@ -226,5 +319,246 @@ mod tests {
         .await
         .unwrap();
         assert!(matches!(out, Outcome::NoSuchCode), "{out:?}");
+    }
+
+    fn local(port: u16) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], port))
+    }
+
+    /// A client socket accepting one authorized session (spawned).
+    fn client_peer(
+        auth: Secret,
+    ) -> (
+        Peer,
+        Fingerprint,
+        tokio::task::JoinHandle<Result<Session, featherdesk_net::NetError>>,
+    ) {
+        let peer = Peer::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let id = Identity::generate();
+        peer.accept_sessions(&id).unwrap();
+        let accepting = {
+            let peer = peer.clone();
+            tokio::spawn(async move { peer.accept_authorized(&auth).await })
+        };
+        (peer, id.fingerprint(), accepting)
+    }
+
+    fn any() -> Peer {
+        Peer::bind("0.0.0.0:0".parse().unwrap()).unwrap()
+    }
+
+    const DEAD: &str = "192.0.2.1:9"; // TEST-NET-1: never answers
+
+    #[tokio::test]
+    async fn direct_race_picks_reachable_address() {
+        let auth = Secret::generate();
+        let (cli, fp, accepting) = client_peer(auth);
+        let good = local(cli.local_addr().port());
+        let addrs = [local(9), DEAD.parse().unwrap(), good];
+        let start = Instant::now();
+        let (session, path) = establish(
+            &any(),
+            "127.0.0.1".parse().unwrap(),
+            &addrs,
+            None,
+            fp,
+            &auth,
+            false,
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        assert!(
+            start.elapsed() < Duration::from_millis(1500),
+            "took {:?}",
+            start.elapsed()
+        );
+        assert_eq!(path, Path::Direct(good));
+        let theirs = accepting.await.unwrap().unwrap();
+        session
+            .send(&Message::VideoConfig {
+                width: 1,
+                height: 1,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            theirs.recv().await.unwrap(),
+            Some(Message::VideoConfig {
+                width: 1,
+                height: 1
+            })
+        );
+    }
+
+    /// A relay with one allocation, the client already bound to it.
+    async fn relay_setup(cli: &Peer) -> (Relay, u64, RelayTicket) {
+        let relay = Relay::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let al = relay.allocate();
+        cli.relay_bind(relay.local_addr(), &al.client);
+        let ticket = RelayTicket {
+            port: relay.local_addr().port(),
+            token: al.controller,
+        };
+        (relay, al.id, ticket)
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_relay_when_direct_fails() {
+        let auth = Secret::generate();
+        let (cli, fp, accepting) = client_peer(auth);
+        let (relay, id, ticket) = relay_setup(&cli).await;
+        let said = Mutex::new(Vec::<String>::new());
+        let start = Instant::now();
+        let (session, path) = establish(
+            &any(),
+            "127.0.0.1".parse().unwrap(),
+            &[DEAD.parse().unwrap()],
+            Some(ticket),
+            fp,
+            &auth,
+            false,
+            &|s| said.lock().unwrap().push(s.to_string()),
+        )
+        .await
+        .unwrap();
+        assert!(
+            start.elapsed() < DIRECT_WAIT + Duration::from_secs(2),
+            "took {:?}",
+            start.elapsed()
+        );
+        assert_eq!(path, Path::Relay);
+        let theirs = accepting.await.unwrap().unwrap();
+        session
+            .send(&Message::VideoConfig {
+                width: 1,
+                height: 1,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            theirs.recv().await.unwrap(),
+            Some(Message::VideoConfig {
+                width: 1,
+                height: 1
+            })
+        );
+        assert!(relay.usage(id).unwrap().relayed);
+        assert!(
+            said.lock()
+                .unwrap()
+                .iter()
+                .any(|s| s == "Connecting through the server…"),
+            "{said:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn force_relay_skips_direct() {
+        let auth = Secret::generate();
+        let (cli, fp, accepting) = client_peer(auth);
+        let (_relay, _id, ticket) = relay_setup(&cli).await;
+        let good = local(cli.local_addr().port());
+        let start = Instant::now();
+        let (_session, path) = establish(
+            &any(),
+            "127.0.0.1".parse().unwrap(),
+            &[good],
+            Some(ticket),
+            fp,
+            &auth,
+            true,
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "took {:?}",
+            start.elapsed()
+        );
+        assert_eq!(path, Path::Relay);
+        assert!(accepting.await.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn no_relay_and_no_direct_is_an_error() {
+        let auth = Secret::generate();
+        let start = Instant::now();
+        let r = establish(
+            &any(),
+            "127.0.0.1".parse().unwrap(),
+            &[DEAD.parse().unwrap()],
+            None,
+            Fingerprint([1; 32]),
+            &auth,
+            false,
+            &|_| {},
+        )
+        .await;
+        let e = format!("{:#}", r.err().expect("must fail"));
+        assert!(e.contains("offers no relay"), "{e}");
+        let t = start.elapsed();
+        assert!(
+            t >= DIRECT_WAIT - Duration::from_millis(100)
+                && t < DIRECT_WAIT + Duration::from_secs(1),
+            "took {t:?}"
+        );
+    }
+
+    /// Two candidates reach the same client (as LAN and loopback do on one
+    /// PC): both sides must end up on the same connection, every time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_good_addresses_give_one_agreed_session() {
+        for round in 0..20 {
+            let auth = Secret::generate();
+            let (cli, fp, accepting) = client_peer(auth);
+            let good = local(cli.local_addr().port());
+            let (mine, _) = establish(
+                &any(),
+                "127.0.0.1".parse().unwrap(),
+                &[good, good],
+                None,
+                fp,
+                &auth,
+                false,
+                &|_| {},
+            )
+            .await
+            .unwrap();
+            let theirs = accepting.await.unwrap().unwrap();
+            theirs
+                .send(&Message::VideoConfig {
+                    width: round,
+                    height: 1,
+                })
+                .await
+                .unwrap();
+            let got = tokio::time::timeout(Duration::from_secs(2), mine.recv()).await;
+            assert!(
+                matches!(got, Ok(Ok(Some(Message::VideoConfig { width, .. }))) if width == round),
+                "round {round}: {got:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn establish_tries_at_most_max_candidates() {
+        let auth = Secret::generate();
+        let (cli, fp, _accepting) = client_peer(auth);
+        let mut addrs = vec![DEAD.parse().unwrap(); featherdesk_proto::MAX_CANDIDATES];
+        addrs.push(local(cli.local_addr().port()));
+        let r = establish(
+            &any(),
+            "127.0.0.1".parse().unwrap(),
+            &addrs,
+            None,
+            fp,
+            &auth,
+            false,
+            &|_| {},
+        )
+        .await;
+        assert!(r.is_err(), "the address past the cap was dialled");
     }
 }

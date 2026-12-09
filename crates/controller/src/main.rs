@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use connect::Outcome;
-use featherdesk_net::{Fingerprint, Session};
+use featherdesk_net::{Fingerprint, Peer, Session};
 use featherdesk_platform::windows::{D3DDevice, GpuFrame, MfDecoder, Renderer, set_dpi_aware};
 use featherdesk_platform::{Decoder, Size};
 use featherdesk_proto::{GoneReason, InputEvent, Message, MouseButton, SessionCode, VideoFrame};
@@ -54,6 +54,8 @@ struct Args {
     server: SocketAddr,
     fingerprint: Fingerprint,
     code: Option<SessionCode>,
+    /// Skip direct attempts and use the server's relay (tests, NAT checks).
+    force_relay: bool,
 }
 
 fn main() {
@@ -64,17 +66,19 @@ fn main() {
     }
 }
 
-const USAGE: &str = "usage: featherdesk --server <host:port> --server-fingerprint <64 hex> [--code \"<code>\"]\n       featherdesk --logout";
+const USAGE: &str = "usage: featherdesk --server <host:port> --server-fingerprint <64 hex> [--code \"<code>\"] [--force-relay]\n       featherdesk --logout\n  --force-relay  connect through the server's relay even if a direct path works (for tests)";
 
 /// `None` for `--logout` (done here).
 fn parse_args() -> Result<Option<Args>> {
     let (mut server, mut fp, mut code) = (None, None, None);
+    let mut force_relay = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--server" => server = Some(args.next().context("--server needs <host:port>")?),
             "--server-fingerprint" => fp = Some(args.next().context("--server-fingerprint needs 64 hex characters")?),
             "--code" => code = Some(args.next().context("--code needs the session code")?),
+            "--force-relay" => force_relay = true,
             "--logout" => {
                 TokenFile::default_location()?.delete();
                 println!("logged out");
@@ -95,7 +99,7 @@ fn parse_args() -> Result<Option<Args>> {
         .next()
         .with_context(|| format!("no address for {server}"))?;
     let code = code.map(|c| c.parse::<SessionCode>().with_context(|| format!("bad code: {c}"))).transpose()?;
-    Ok(Some(Args { server, fingerprint: fp.parse().context("bad --server-fingerprint")?, code }))
+    Ok(Some(Args { server, fingerprint: fp.parse().context("bad --server-fingerprint")?, code, force_relay }))
 }
 
 fn client(hwnd: windows::Win32::Foundation::HWND) -> Size {
@@ -277,10 +281,12 @@ fn outcome_text(o: &Outcome) -> &'static str {
 /// `None` when the start window closed first.
 async fn start_phase(args: &Args, start: StartHandle, mut cmds: UnboundedReceiver<StartCmd>) -> Result<Option<Session>> {
     let tokens = TokenFile::default_location()?;
+    // One socket for the server link and the session (see `Peer`).
+    let peer = Peer::bind(SocketAddr::from(([0, 0, 0, 0], 0)))?;
     let mut first = args.code;
     'login: loop {
         start.status("Signing in…", true);
-        let (link, profile) = login::ensure(args.server, args.fingerprint, &tokens, &start).await?;
+        let (link, profile) = login::ensure(&peer, args.server, args.fingerprint, &tokens, &start).await?;
         log::info!("signed in as @{}", profile.login);
         start.update(StartUpdate::SignedIn(profile.login.clone()));
         loop {
@@ -306,10 +312,12 @@ async fn start_phase(args: &Args, start: StartHandle, mut cmds: UnboundedReceive
                 }
             };
             match outcome {
-                Outcome::Allowed { addrs, client_fp, auth } => {
+                Outcome::Allowed { addrs, relay, client_fp, auth } => {
                     start.status("Connecting…", true);
-                    match connect::dial(&addrs, client_fp, &auth).await {
-                        Ok(session) => return Ok(Some(session)),
+                    let status = |s: &str| start.status(s, true);
+                    let server_ip = args.server.ip();
+                    match connect::establish(&peer, server_ip, &addrs, relay, client_fp, &auth, args.force_relay, &status).await {
+                        Ok((session, _path)) => return Ok(Some(session)),
                         Err(e) => start.status(&format!("{e:#}"), false),
                     }
                 }

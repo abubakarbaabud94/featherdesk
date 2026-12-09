@@ -119,13 +119,23 @@ impl Session {
         // stream first and wait until the peer acknowledged all of it.
         self.ctl.finish(wait).await;
         self.close(reason);
-        let _ = tokio::time::timeout(wait, self.endpoint.wait_idle()).await;
+        if self.endpoint.open_connections() <= 1 {
+            // Only this session uses the socket: wait until the close was sent.
+            let _ = tokio::time::timeout(wait, self.endpoint.wait_idle()).await;
+        } else {
+            // The signal link shares the socket and keeps it open, so the
+            // endpoint never goes idle: give the close a moment to go out.
+            tokio::time::sleep(CLOSE_GRACE).await;
+        }
     }
 
     pub fn close(&self, reason: &str) {
         self.conn.close(0u32.into(), reason.as_bytes());
     }
 }
+
+/// How long `shutdown` lets the close go out when the socket stays open.
+const CLOSE_GRACE: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// A peer that called `close` ended the session on purpose: report `None`.
 pub(crate) fn clean_or_err<T>(e: quinn::ConnectionError) -> Result<Option<T>, NetError> {

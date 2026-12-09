@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- featherdesk logo: a light feather on a rounded tile. Original artwork,
+       licensed like the rest of featherdesk (MIT or Apache-2.0). -->
+  <defs>
+    <linearGradient id="tile" gradientUnits="userSpaceOnUse" x1="16" y1="16" x2="240" y2="240">
+      <stop offset="0" stop-color="#3B5BFD"/>
+      <stop offset="0.55" stop-color="#1D8FD8"/>
+      <stop offset="1" stop-color="#14B8A6"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="232" height="232" rx="56" fill="url(#tile)"/>
+  <!-- the quill, sticking out below the vane -->
+  <path d="M104 164 L62 208" stroke="#FFFFFF" stroke-width="11" stroke-linecap="round"/>
+  <!-- the vane: narrow at the tip, full at the base -->
+  <path d="M200 52 C164 56 116 78 96 120 C84 144 84 166 92 178 C116 182 150 170 172 144 C192 120 200 88 200 52 Z" fill="#FFFFFF"/>
+  <!-- the shaft and two notches, cut in the tile's colour -->
+  <g fill="none" stroke="url(#tile)" stroke-linecap="round">
+    <path d="M98 172 C126 138 160 100 194 60" stroke-width="6"/>
+    <path d="M100 100 L126 118" stroke-width="8"/>
+    <path d="M192 128 L160 120" stroke-width="8"/>
+  </g>
+</svg>

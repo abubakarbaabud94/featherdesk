@@ -69,8 +69,7 @@ fn main() {
     featherdesk_platform::windows::attach_parent_console();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     if let Err(e) = run() {
-        eprintln!("featherdesk: {e:#}");
-        featherdesk_platform::windows::error_box(&format!("{e:#}"));
+        featherdesk_platform::windows::startup_error("featherdesk", &format!("{e:#}"));
         std::process::exit(1);
     }
 }
@@ -103,8 +102,9 @@ fn parse_args() -> Result<Option<Args>> {
             other => bail!("unknown argument: {other}\n{USAGE}"),
         }
     }
-    let server = builtin::pick(server, builtin::SERVER).context(NO_SERVER)?;
-    let fp = builtin::pick(fp, builtin::SERVER_FINGERPRINT).context(NO_SERVER)?;
+    let (server, fp) = builtin::pick_pair(server, fp, (builtin::SERVER, builtin::SERVER_FINGERPRINT))
+        .map_err(anyhow::Error::msg)?
+        .context(NO_SERVER)?;
     let server = builtin::resolve_v4(&server).with_context(|| format!("bad server address: {server}"))?;
     let code = code.map(|c| c.parse::<SessionCode>().with_context(|| format!("bad code: {c}"))).transpose()?;
     Ok(Some(Args { server, fingerprint: fp.parse().context("bad --server-fingerprint")?, code, force_relay, force_tcp }))

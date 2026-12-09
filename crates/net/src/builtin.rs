@@ -19,9 +19,22 @@ pub fn usage_note() -> String {
     }
 }
 
-/// The value given on the command line, else the built-in one.
-pub fn pick(arg: Option<String>, builtin: Option<&str>) -> Option<String> {
-    arg.or_else(|| builtin.map(str::to_owned))
+/// The server and its fingerprint: both from the command line, else both
+/// built in (`builtin` is `(SERVER, SERVER_FINGERPRINT)`). Only one of the
+/// two on the command line is an error: it would be checked against the
+/// other server's fingerprint. `Ok(None)`: no server at all.
+#[allow(clippy::type_complexity)]
+pub fn pick_pair(
+    server: Option<String>,
+    fingerprint: Option<String>,
+    builtin: (Option<&str>, Option<&str>),
+) -> Result<Option<(String, String)>, &'static str> {
+    match (server, fingerprint, builtin) {
+        (Some(s), Some(f), _) => Ok(Some((s, f))),
+        (None, None, (Some(s), Some(f))) => Ok(Some((s.to_owned(), f.to_owned()))),
+        (None, None, _) => Ok(None),
+        _ => Err("--server and --server-fingerprint go together: give both or neither"),
+    }
 }
 
 /// `host:port` in form, without looking the name up: the apps look it up
@@ -47,10 +60,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pick_prefers_argument_then_builtin() {
-        assert_eq!(pick(Some("a:1".into()), Some("b:2")).as_deref(), Some("a:1"));
-        assert_eq!(pick(None, Some("b:2")).as_deref(), Some("b:2"));
-        assert_eq!(pick(None, None), None);
+    fn server_and_fingerprint_go_together() {
+        let some = |s: &str| Some(s.to_string());
+        let b = (Some("b:2"), Some("bf"));
+        assert_eq!(pick_pair(some("a:1"), some("af"), b), Ok(Some(("a:1".into(), "af".into()))));
+        assert_eq!(pick_pair(None, None, b), Ok(Some(("b:2".into(), "bf".into()))));
+        assert_eq!(pick_pair(None, None, (None, None)), Ok(None));
+        // One without the other would pair a server with the wrong fingerprint.
+        assert!(pick_pair(some("a:1"), None, b).is_err());
+        assert!(pick_pair(None, some("af"), b).is_err());
     }
 
     #[test]

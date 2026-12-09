@@ -461,6 +461,7 @@ impl StartHandle {
 
     /// The network thread failed; the window shows `text` and closes.
     pub fn failed(&self, text: String) {
+        log::warn!("{text}");
         QUEUE.lock().unwrap().push(StartUpdate::Failed(text));
         post(self.0, WM_UPDATE);
         post(self.0, WM_FAILED);

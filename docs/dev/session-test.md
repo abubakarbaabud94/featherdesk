@@ -7,7 +7,17 @@
 .\scripts\e2e-input.ps1     # "hi" typed and Shift released, now through the server
 .\scripts\e2e-relay.ps1     # Plan 4: a session through the server's UDP relay (4 checks)
 .\scripts\e2e-tcp.ps1       # Plan 5: sessions through the server's TCP relay (8 checks)
+.\scripts\e2e-admin.ps1     # Plan 6: the log, reports and blocks via the admin CLI (4 checks)
 ```
+
+`e2e-admin.ps1` checks:
+
+1. after an allowed session, `sessions fake-helper` lists an `allowed` row;
+2. after a request the client answers with **Report**, `reports` lists
+   `@fake-helper (id …): 1 report(s)`;
+3. after `block fake-helper`, a controller with no saved login is refused ("blocked on
+   this server" in its log) and the client shows no request within 5 s;
+4. after `unblock fake-helper`, a controller signs in again.
 
 `e2e-tcp.ps1` runs two rounds: A with both apps on `--force-tcp` (as when UDP is
 blocked on both sides), B with only the controller on `--force-tcp` (the server bridges
@@ -83,6 +93,14 @@ with `--force-tcp`, so the session is 1728×1080 through the TCP relay, 15 s):
 | `featherdesk-client` | code shown, over TCP | 2.2 MB | 10 MB |
 | `featherdesk-client` | in a TCP-relayed session | 85.1 MB | 90 MB |
 | `featherdesk` | in a TCP-relayed session | 73.9 MB | 80 MB |
+
+Plan 6, 2026-12-09, same PC and method (server with `tcp_fallback = true` and the default
+`[limits]`; the session is `e2e-tcp.ps1`):
+
+| Process | State | Measured | Limit |
+|---|---|---|---|
+| `featherdesk-server` | idle, relay and TCP bound | 1.1 MB | 15 MB |
+| `featherdesk-server` | relaying a TCP session | 1.5–1.6 MB | — |
 
 Plan 5 exe sizes: `featherdesk-client.exe` 2,478 KB, `featherdesk.exe` 2,281 KB,
 `featherdesk-server.exe` 5,222 KB (real GitHub; 4,092 KB built with `fake-github`).

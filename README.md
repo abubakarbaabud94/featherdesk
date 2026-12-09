@@ -4,7 +4,7 @@ A featherweight, open-source, attended remote desktop for Windows, written in Ru
 The person being helped runs one small exe and clicks **Allow**; the helper sees and
 controls their screen. No install, no background service, end-to-end encrypted.
 
-**Status: work in progress.** Plan 5 of 7: a small server matches the helper to the
+**Status: work in progress.** Plan 6 of 7: a small server matches the helper to the
 person being helped by a session code; the helper signs in with GitHub, the other side
 sees who is asking and clicks **Allow**, **Deny** or **Report**. Screen, mouse and
 keyboard then go over an encrypted QUIC link: directly when the two PCs can reach each
@@ -46,6 +46,16 @@ is kept in `%APPDATA%\featherdesk\login.bin`, encrypted for the Windows user;
 
 For the PC being helped: during a session the small window says "@login is viewing your
 screen", with **Stop** and **Report**.
+
+## Safeguards
+
+A server can be public, so it guards against abuse without seeing any content:
+GitHub accounts younger than 30 days cannot sign in; each account has a daily limit
+of requests and of relayed minutes; sign-ins and TCP tunnels are limited per IP
+address. The server logs one line per request (who, when, how it ended, how long,
+which path; never screens or input) for 90 days. The client's **Report** button
+reaches the person running the server, who can block an account from the command
+line: `featherdesk-server --config <file> block <user>`. See `docs/dev/admin.md`.
 
 ## Limitations
 

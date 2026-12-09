@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 
 use serde::{Deserialize, Serialize};
 
-pub const SIGNAL_VERSION: u16 = 2;
+pub const SIGNAL_VERSION: u16 = 3;
 
 /// Who is asking to connect, as the server verified it with GitHub.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -74,6 +74,8 @@ pub enum Signal {
     LoginFailed { reason: String },
     NoSuchCode,
     Busy,
+    /// The server will not pass this request on (a limit, or a blocked account).
+    Refused { reason: String },
     ClientPake { pake: Vec<u8>, confirm: [u8; 32], fingerprint: [u8; 32] },
     Allowed { addrs: Vec<SocketAddr>, relay: Option<RelayTicket> },
     Denied,

@@ -12,10 +12,11 @@ use featherdesk_proto::{GoneReason, MAX_CANDIDATES, Profile, RelayTicket, Signal
 use ring::rand::{SecureRandom, SystemRandom};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
+use crate::config::Limits;
 use crate::github::GitHub;
 use crate::login;
 use crate::relay::{Relay, Usage};
-use crate::store::Store;
+use crate::store::{Ended, SessionPath, Store};
 use crate::tcp::Tunnels;
 
 type Tx = UnboundedSender<Signal>;
@@ -64,7 +65,18 @@ pub struct Registry {
     store: Arc<Mutex<Store>>,
     relay: Option<Relay>,
     tunnels: Tunnels,
+    limits: Limits,
 }
+
+/// Stands for an allowed session's end; `drop_request` fills in its time,
+/// path and bytes.
+const ALLOWED: Ended = Ended::Allowed { secs: 0, path: SessionPath::Direct, bytes: 0 };
+
+/// One day, for the per-account limits.
+const DAY_SECS: i64 = 86_400;
+
+/// Relayed sessions one account may have running at once.
+const RELAYED_AT_ONCE: usize = 2;
 
 /// Candidates worth sending: IPv4 only (Plan 4), no duplicates, at most
 /// `MAX_CANDIDATES`, always including `seen` (the address the server saw;
@@ -108,8 +120,53 @@ fn random_id(taken: &HashMap<u32, ClientEntry>) -> u32 {
 }
 
 impl Registry {
-    pub fn new(store: Arc<Mutex<Store>>, relay: Option<Relay>, tunnels: Tunnels) -> Registry {
-        Registry { inner: Arc::default(), next_req: Arc::new(AtomicU64::new(1)), store, relay, tunnels }
+    pub fn new(store: Arc<Mutex<Store>>, relay: Option<Relay>, tunnels: Tunnels, limits: Limits) -> Registry {
+        Registry { inner: Arc::default(), next_req: Arc::new(AtomicU64::new(1)), store, relay, tunnels, limits }
+    }
+
+    /// Why `github_id` may not send a request now, if it may not. Its
+    /// requests still open count as well as the logged ones. A store error
+    /// lets the request through (and is logged). Called with `inner` held.
+    fn refusal(&self, inner: &Inner, github_id: u64) -> Option<String> {
+        let open = inner.requests.values().filter(|r| r.github_id == github_id).count() as u32;
+        let s = self.store.lock().unwrap();
+        let check = || -> anyhow::Result<Option<String>> {
+            if s.is_blocked(github_id)? {
+                return Ok(Some(login::BLOCKED.into()));
+            }
+            let n = self.limits.requests_per_day;
+            if s.requests_since(github_id, crate::store::now() - DAY_SECS)? + open >= n {
+                return Ok(Some(format!("you have reached this server's limit of {n} requests in 24 hours; try again later")));
+            }
+            Ok(None)
+        };
+        check().unwrap_or_else(|e| {
+            log::warn!("checking the limits of {github_id}: {e:#}");
+            None
+        })
+    }
+
+    /// Whether `github_id` may have one more relayed session now: fewer than
+    /// `RELAYED_AT_ONCE` running, and relay minutes left today, counting the
+    /// running ones (true on a store error). Called with `inner` held.
+    fn relay_left(&self, inner: &Inner, github_id: u64) -> bool {
+        let running: Vec<u64> = inner
+            .requests
+            .values()
+            .filter(|r| r.github_id == github_id && r.alloc.is_some())
+            .map(|r| r.allowed_at.map_or(0, |at| at.elapsed().as_secs()))
+            .collect();
+        if running.len() >= RELAYED_AT_ONCE {
+            return false;
+        }
+        let used = self.store.lock().unwrap().relay_secs_since(github_id, crate::store::now() - DAY_SECS);
+        match used {
+            Ok(secs) => secs + running.iter().sum::<u64>() < u64::from(self.limits.relay_minutes_per_day) * 60,
+            Err(e) => {
+                log::warn!("reading the relay use of {github_id}: {e:#}");
+                true
+            }
+        }
     }
 
     /// The app's real address, and the address to offer as its candidate
@@ -124,14 +181,28 @@ impl Registry {
 
     /// Ends a request, telling the controller `to_controller`. An allowed one
     /// frees its relay allocation and logs the session's metadata.
-    fn drop_request(&self, inner: &mut Inner, req: u64, to_controller: Option<Signal>) {
+    /// `ended` is how it ended; `ALLOWED` is filled in from the session.
+    fn drop_request(&self, inner: &mut Inner, req: u64, to_controller: Option<Signal>, ended: Ended) {
         if let Some(r) = inner.requests.remove(&req) {
             let usage = match (&self.relay, r.alloc) {
                 (Some(relay), Some(id)) => relay.release(id),
                 _ => Usage::default(),
             };
+            let mut ended = ended;
             if let Some(at) = r.allowed_at {
-                log::info!("{}", session_summary(&r.login, r.client_id, at.elapsed().as_secs(), usage));
+                let secs = at.elapsed().as_secs();
+                log::info!("{}", session_summary(&r.login, r.client_id, secs, usage));
+                if ended == ALLOWED {
+                    let path = match (usage.relayed, usage.tcp) {
+                        (false, _) => SessionPath::Direct,
+                        (true, false) => SessionPath::Relay,
+                        (true, true) => SessionPath::TcpRelay,
+                    };
+                    ended = Ended::Allowed { secs, path, bytes: usage.bytes };
+                }
+            }
+            if let Err(e) = self.store.lock().unwrap().log_request(r.github_id, crate::store::now(), &ended) {
+                log::warn!("logging a request: {e:#}");
             }
             if let Some(c) = inner.clients.get_mut(&r.client_id) {
                 if c.busy == Some(req) {
@@ -161,7 +232,8 @@ impl Registry {
                 // After Allow the two are in their direct session: nothing to tell.
                 let pending = inner.requests.get(&req).is_some_and(|r| r.state != ReqState::Allowed);
                 let tell = pending.then_some(Signal::Gone { reason: GoneReason::Closed });
-                self.drop_request(inner, req, tell);
+                let ended = if pending { Ended::ClientLeft } else { ALLOWED };
+                self.drop_request(inner, req, tell, ended);
             }
         }
     }
@@ -191,7 +263,7 @@ impl Registry {
             }
             Signal::Abandon { .. } => {
                 log::info!("controller @{} → {id}: wrong code", inner.requests[&req].login);
-                self.drop_request(&mut inner, req, Some(Signal::Gone { reason: GoneReason::WrongCode }));
+                self.drop_request(&mut inner, req, Some(Signal::Gone { reason: GoneReason::WrongCode }), Ended::WrongCode);
             }
             // Only once, and only after the controller proved the code: before
             // that nobody gets an address or a relay ticket.
@@ -202,7 +274,15 @@ impl Registry {
                 // The client's session uses the socket of its link to us, so
                 // the address we see is its outside address for the session.
                 let addrs = candidates(addrs, client_addr);
-                let alloc = self.relay.as_ref().map(|relay| (relay.allocate(), relay.local_addr().port()));
+                let (github_id, login) = (inner.requests[&req].github_id, inner.requests[&req].login.clone());
+                let relay = match &self.relay {
+                    Some(_) if !self.relay_left(&inner, github_id) => {
+                        log::info!("@{login} has used its relay minutes for today, or has {RELAYED_AT_ONCE} relayed sessions running; no relay for this session");
+                        None
+                    }
+                    other => other.as_ref(),
+                };
+                let alloc = relay.map(|relay| (relay.allocate(), relay.local_addr().port()));
                 let r = inner.requests.get_mut(&req).expect("checked above");
                 r.state = ReqState::Allowed;
                 r.allowed_at = Some(Instant::now());
@@ -217,7 +297,7 @@ impl Registry {
             }
             Signal::Answer { allow: false, .. } => {
                 log::info!("controller @{} → {id}: denied", inner.requests[&req].login);
-                self.drop_request(&mut inner, req, Some(Signal::Denied));
+                self.drop_request(&mut inner, req, Some(Signal::Denied), Ended::Denied);
             }
             Signal::Report { .. } => {
                 let r = &inner.requests[&req];
@@ -225,9 +305,9 @@ impl Registry {
                 if let Err(e) = self.store.lock().unwrap().add_report(r.github_id, r.client_ip) {
                     log::warn!("storing a report: {e:#}");
                 }
-                self.drop_request(&mut inner, req, Some(Signal::Denied));
+                self.drop_request(&mut inner, req, Some(Signal::Denied), Ended::Reported);
             }
-            Signal::SessionOver { .. } => self.drop_request(&mut inner, req, None),
+            Signal::SessionOver { .. } => self.drop_request(&mut inner, req, None, ALLOWED),
             _ => unreachable!("filtered above"),
         }
     }
@@ -244,6 +324,13 @@ impl Registry {
         client_ip_of: impl Fn(u32) -> Option<IpAddr>,
     ) -> Option<u64> {
         let mut inner = self.inner.lock().unwrap();
+        // Checked and the request added under one `inner` lock, so parallel
+        // links of one account cannot all slip under the limit.
+        if let Some(reason) = self.refusal(&inner, profile.github_id) {
+            log::info!("controller @{} → {id}: refused: {reason}", profile.login);
+            let _ = ctl.send(Signal::Refused { reason });
+            return None;
+        }
         let Some(client) = inner.clients.get_mut(&id) else {
             let _ = ctl.send(Signal::NoSuchCode);
             return None;
@@ -296,7 +383,7 @@ impl Registry {
             if let Some(c) = inner.clients.get(&client_id) {
                 let _ = c.tx.send(Signal::Cancelled { req });
             }
-            self.drop_request(&mut inner, req, None);
+            self.drop_request(&mut inner, req, None, Ended::Cancelled);
         }
     }
 }
@@ -401,14 +488,43 @@ pub async fn serve_on(listener: SignalListener, gh: Arc<dyn GitHub>, store: Arc<
 
 /// `serve_on`, knowing which links come through the TCP front's `tunnels`.
 pub async fn serve_with(listener: SignalListener, gh: Arc<dyn GitHub>, store: Arc<Mutex<Store>>, relay: Option<Relay>, tunnels: Tunnels) {
-    let reg = Registry::new(store.clone(), relay, tunnels);
+    serve_limited(listener, gh, store, relay, tunnels, Limits::default()).await
+}
+
+/// Logins started per IP over the last hour.
+#[derive(Clone, Default)]
+struct LoginRate(Arc<Mutex<HashMap<IpAddr, Vec<Instant>>>>);
+
+impl LoginRate {
+    /// Counts a login from `ip`; false if it is over `per_hour`.
+    fn admit(&self, ip: IpAddr, per_hour: u32) -> bool {
+        let hour = std::time::Duration::from_secs(3600);
+        let now = Instant::now();
+        let mut map = self.0.lock().unwrap();
+        map.retain(|_, v| {
+            v.retain(|t| now.duration_since(*t) < hour);
+            !v.is_empty()
+        });
+        let v = map.entry(ip).or_default();
+        if v.len() >= per_hour as usize {
+            return false;
+        }
+        v.push(now);
+        true
+    }
+}
+
+/// `serve_with`, with the safeguards in `limits`.
+pub async fn serve_limited(listener: SignalListener, gh: Arc<dyn GitHub>, store: Arc<Mutex<Store>>, relay: Option<Relay>, tunnels: Tunnels, limits: Limits) {
+    let reg = Registry::new(store.clone(), relay, tunnels, limits.clone());
     let ips = ClientIps::default();
+    let logins = LoginRate::default();
     loop {
         let incoming = match listener.incoming().await {
             Ok(i) => i,
             Err(_) => return, // the listener closed
         };
-        let (reg, ips, gh, store) = (reg.clone(), ips.clone(), gh.clone(), store.clone());
+        let (reg, ips, gh, store, logins, limits) = (reg.clone(), ips.clone(), gh.clone(), store.clone(), logins.clone(), limits.clone());
         // Each handshake in its own task: a slow or silent peer holds up no one.
         tokio::spawn(async move {
             let link = match incoming.finish().await {
@@ -421,7 +537,13 @@ pub async fn serve_with(listener: SignalListener, gh: Arc<dyn GitHub>, store: Ar
             };
             match first {
                 Signal::Register => client_task(link, reg, ips).await,
-                m @ (Signal::Resume { .. } | Signal::StartLogin) => match login::run(&link, m, gh.as_ref(), &store).await {
+                Signal::StartLogin if !logins.admit(reg.seen(&link).0.ip(), limits.logins_per_ip_per_hour) => {
+                    log::info!("too many logins from {}", reg.seen(&link).0.ip());
+                    let reason = "too many logins from your network; try again in an hour".to_string();
+                    let _ = link.send(&Signal::LoginFailed { reason }).await;
+                    link.shutdown("login rate").await;
+                }
+                m @ (Signal::Resume { .. } | Signal::StartLogin) => match login::run(&link, m, gh.as_ref(), &store, limits.min_account_age_days).await {
                     Ok(Some((_user, profile))) => controller_task(link, profile, reg, ips).await,
                     Ok(None) => link.shutdown("login ended").await,
                     Err(e) => log::warn!("login: {e:#}"),

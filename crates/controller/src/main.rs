@@ -269,14 +269,15 @@ fn run() -> Result<()> {
 }
 
 /// What the start window says about an outcome other than Allowed.
-fn outcome_text(o: &Outcome) -> &'static str {
+fn outcome_text(o: &Outcome) -> String {
     match o {
-        Outcome::Allowed { .. } => "They said yes.",
-        Outcome::Denied => "They said no.",
-        Outcome::WrongCode | Outcome::Gone(GoneReason::WrongCode) => "Wrong code — check it with them.",
-        Outcome::NoSuchCode => "No such code.",
-        Outcome::Busy => "Someone else is already connecting.",
-        Outcome::Gone(GoneReason::Closed) => "They closed featherdesk.",
+        Outcome::Allowed { .. } => "They said yes.".into(),
+        Outcome::Denied => "They said no.".into(),
+        Outcome::WrongCode | Outcome::Gone(GoneReason::WrongCode) => "Wrong code — check it with them.".into(),
+        Outcome::NoSuchCode => "No such code.".into(),
+        Outcome::Busy => "Someone else is already connecting.".into(),
+        Outcome::Gone(GoneReason::Closed) => "They closed featherdesk.".into(),
+        Outcome::Refused(reason) => format!("The server refused: {reason}"),
     }
 }
 
@@ -327,7 +328,7 @@ async fn start_phase(args: &Args, start: StartHandle, mut cmds: UnboundedReceive
                         Err(e) => start.status(&format!("{e:#}"), false),
                     }
                 }
-                other => start.status(outcome_text(&other), false),
+                other => start.status(&outcome_text(&other), false),
             }
         }
     }

@@ -9,8 +9,10 @@ use featherdesk_net::{ControllerPake, Fingerprint, Identity, SignalLink, SignalL
 use featherdesk_proto::{GoneReason, RelayTicket, SessionCode, Signal};
 use featherdesk_server::github::FakeGitHub;
 use featherdesk_server::relay::{Relay, Usage};
-use featherdesk_server::rendezvous::{serve_on, session_summary};
-use featherdesk_server::store::Store;
+use featherdesk_server::config::Limits;
+use featherdesk_server::rendezvous::{serve_limited, serve_on, session_summary};
+use featherdesk_server::tcp::Tunnels;
+use featherdesk_server::store::{Ended, SessionPath, Store};
 
 struct Server {
     addr: SocketAddr,
@@ -29,6 +31,25 @@ fn start_with(relay: Option<Relay>) -> Server {
     let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
     tokio::spawn(serve_on(listener, Arc::new(FakeGitHub), store.clone(), relay));
     Server { addr, fp: id.fingerprint(), store }
+}
+
+fn start_limited(limits: Limits, relay: Option<Relay>) -> Server {
+    let id = Identity::generate();
+    let listener = SignalListener::bind("127.0.0.1:0".parse().unwrap(), &id).unwrap();
+    let addr = listener.local_addr();
+    let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+    tokio::spawn(serve_limited(listener, Arc::new(FakeGitHub), store.clone(), relay, Tunnels::default(), limits));
+    Server { addr, fp: id.fingerprint(), store }
+}
+
+/// A fresh link's `StartLogin`; returns the server's answer after the login code.
+async fn try_login(s: &Server) -> Signal {
+    let link = connect_signal(s.addr, s.fp).await.unwrap();
+    link.send(&Signal::StartLogin).await.unwrap();
+    match recv(&link).await {
+        Signal::LoginCode { .. } => recv(&link).await,
+        other => other,
+    }
 }
 
 async fn start_relay() -> (Server, Relay) {
@@ -357,4 +378,157 @@ async fn candidate_lists_are_capped() {
         assert!(addrs.len() <= featherdesk_proto::MAX_CANDIDATES, "{} candidates", addrs.len());
         assert!(addrs.contains(&SocketAddr::from(([127, 0, 0, 1], seen))), "the observed address is kept: {addrs:?}");
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn young_account_cannot_log_in() {
+    let s = start_limited(Limits { min_account_age_days: 100_000, ..Limits::default() }, None);
+    let Signal::LoginFailed { reason } = try_login(&s).await else { panic!("expected LoginFailed") };
+    assert!(reason.contains("at least 100000 days old"), "{reason}");
+    assert!(reason.contains("days old"), "{reason}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn blocked_account_cannot_log_in() {
+    let s = start_limited(Limits::default(), None);
+    assert!(matches!(try_login(&s).await, Signal::LoggedIn { .. }));
+    {
+        let st = s.store.lock().unwrap();
+        let (id, _) = st.find_user("fake-helper").unwrap().unwrap();
+        st.set_blocked(id, true).unwrap();
+    }
+    let Signal::LoginFailed { reason } = try_login(&s).await else { panic!("expected LoginFailed") };
+    assert_eq!(reason, "this GitHub account is blocked on this server");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn login_rate_limited_per_ip() {
+    let s = start_limited(Limits { logins_per_ip_per_hour: 2, ..Limits::default() }, None);
+    assert!(matches!(try_login(&s).await, Signal::LoggedIn { .. }));
+    assert!(matches!(try_login(&s).await, Signal::LoggedIn { .. }));
+    let Signal::LoginFailed { reason } = try_login(&s).await else { panic!("expected LoginFailed") };
+    assert_eq!(reason, "too many logins from your network; try again in an hour");
+}
+
+fn fake_id(s: &Server) -> u64 {
+    s.store.lock().unwrap().find_user("fake-helper").unwrap().expect("logged in once").0
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn request_limit_refuses_connect() {
+    let s = start_limited(Limits { requests_per_day: 1, ..Limits::default() }, None);
+    let (cli, ctl, req) = confirmed(&s, vec![]).await;
+    cli.send(&Signal::Answer { req, allow: false, addrs: vec![] }).await.unwrap();
+    assert_eq!(recv(&ctl).await, Signal::Denied);
+    let (_, id) = client(&s).await;
+    let (pake, msg) = ControllerPake::start(&SessionCode { id, secret: SECRET });
+    ctl.send(&Signal::Connect { id, pake: msg, addrs: vec![] }).await.unwrap();
+    let Signal::Refused { reason } = recv(&ctl).await else { panic!("expected Refused") };
+    assert!(reason.contains("limit of 1"), "{reason}");
+    assert!(tokio::time::timeout(Duration::from_millis(500), cli.recv()).await.is_err(), "the client heard something");
+    drop(pake);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn blocked_controller_is_refused_at_connect() {
+    let s = start_limited(Limits::default(), None);
+    let (cli, id) = client(&s).await;
+    let ctl = controller(&s).await;
+    let fid = fake_id(&s);
+    s.store.lock().unwrap().set_blocked(fid, true).unwrap();
+    let (pake, msg) = ControllerPake::start(&SessionCode { id, secret: SECRET });
+    ctl.send(&Signal::Connect { id, pake: msg, addrs: vec![] }).await.unwrap();
+    assert_eq!(recv(&ctl).await, Signal::Refused { reason: "this GitHub account is blocked on this server".into() });
+    assert!(tokio::time::timeout(Duration::from_millis(500), cli.recv()).await.is_err(), "the client heard something");
+    drop(pake);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn no_relay_ticket_after_relay_minutes() {
+    let relay = Relay::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let s = start_limited(Limits { relay_minutes_per_day: 1, ..Limits::default() }, Some(relay));
+    let (cli, ctl, req) = confirmed(&s, vec![]).await;
+    let fid = fake_id(&s);
+    let now = featherdesk_server::store::now();
+    s.store.lock().unwrap().log_request(fid, now, &Ended::Allowed { secs: 60, path: SessionPath::Relay, bytes: 1 }).unwrap();
+    cli.send(&Signal::Answer { req, allow: true, addrs: vec![] }).await.unwrap();
+    assert!(matches!(recv(&ctl).await, Signal::Allowed { relay: None, .. }));
+    assert!(matches!(recv(&cli).await, Signal::Punch { relay: None, .. }));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn requests_are_logged() {
+    let s = start_limited(Limits::default(), None);
+    // Denied.
+    let (cli, ctl, req) = confirmed(&s, vec![]).await;
+    cli.send(&Signal::Answer { req, allow: false, addrs: vec![] }).await.unwrap();
+    assert_eq!(recv(&ctl).await, Signal::Denied);
+    // Wrong code: the client abandons.
+    let (cli2, id2) = client(&s).await;
+    let (pake, msg) = ControllerPake::start(&SessionCode { id: id2, secret: SECRET });
+    ctl.send(&Signal::Connect { id: id2, pake: msg, addrs: vec![] }).await.unwrap();
+    let Signal::Request { req: req2, .. } = recv(&cli2).await else { panic!("expected Request") };
+    cli2.send(&Signal::Abandon { req: req2 }).await.unwrap();
+    assert_eq!(recv(&ctl).await, Signal::Gone { reason: GoneReason::WrongCode });
+    drop(pake);
+    // Allowed, then over.
+    let (cli3, ctl3, req3) = confirmed(&s, vec![]).await;
+    cli3.send(&Signal::Answer { req: req3, allow: true, addrs: vec![] }).await.unwrap();
+    assert!(matches!(recv(&ctl3).await, Signal::Allowed { .. }));
+    cli3.send(&Signal::SessionOver { req: req3 }).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let fid = fake_id(&s);
+    let rows = s.store.lock().unwrap().recent_sessions(fid, 20).unwrap();
+    let outcomes: Vec<&str> = rows.iter().map(|r| r.outcome.as_str()).collect();
+    assert_eq!(outcomes, ["allowed", "wrong code", "denied"]);
+    assert_eq!(rows[0].path.as_deref(), Some("direct"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn pending_requests_count_toward_the_limit() {
+    let s = start_limited(Limits { requests_per_day: 1, ..Limits::default() }, None);
+    // A first request, still waiting for its client.
+    let (_cli, _ctl, _req) = confirmed(&s, vec![]).await;
+    // A second link of the same account asks another client.
+    let (cli2, id2) = client(&s).await;
+    let ctl2 = controller(&s).await;
+    let (pake, msg) = ControllerPake::start(&SessionCode { id: id2, secret: SECRET });
+    ctl2.send(&Signal::Connect { id: id2, pake: msg, addrs: vec![] }).await.unwrap();
+    let Signal::Refused { reason } = recv(&ctl2).await else { panic!("expected Refused") };
+    assert!(reason.contains("limit of 1"), "{reason}");
+    assert!(tokio::time::timeout(Duration::from_millis(500), cli2.recv()).await.is_err(), "the client heard something");
+    drop(pake);
+}
+
+async fn allow(s: &Server) -> (SignalLink, SignalLink, Option<featherdesk_proto::RelayTicket>) {
+    let (cli, ctl, req) = confirmed(s, vec![]).await;
+    cli.send(&Signal::Answer { req, allow: true, addrs: vec![] }).await.unwrap();
+    let Signal::Allowed { relay, .. } = recv(&ctl).await else { panic!("expected Allowed") };
+    (cli, ctl, relay)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn running_relayed_session_counts_toward_relay_minutes() {
+    let relay = Relay::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let s = start_limited(Limits { relay_minutes_per_day: 1, ..Limits::default() }, Some(relay));
+    let (_c, _k, _) = confirmed(&s, vec![]).await; // logs the fake user in
+    let fid = fake_id(&s);
+    let now = featherdesk_server::store::now();
+    s.store.lock().unwrap().log_request(fid, now, &Ended::Allowed { secs: 59, path: SessionPath::Relay, bytes: 1 }).unwrap();
+    let (_c1, _k1, first) = allow(&s).await;
+    assert!(first.is_some(), "59 s used: a relay is still offered");
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let (_c2, _k2, second) = allow(&s).await;
+    assert!(second.is_none(), "59 s logged + 1 s running: no relay left");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn relayed_sessions_at_once_are_capped() {
+    let relay = Relay::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let s = start_limited(Limits::default(), Some(relay));
+    let (_c1, _k1, a) = allow(&s).await;
+    let (_c2, _k2, b) = allow(&s).await;
+    let (_c3, _k3, c) = allow(&s).await;
+    assert!(a.is_some() && b.is_some(), "two relayed sessions at once are fine");
+    assert!(c.is_none(), "a third relayed session at once gets no relay");
 }

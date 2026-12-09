@@ -32,8 +32,11 @@ fn any_local() -> SocketAddr {
 /// A server with its TCP front on the signal port number. Windows reserves
 /// some TCP ranges, so retry until a port is free on both.
 async fn start(relay: Option<Relay>) -> Server {
+    start_with(relay, Tunnels::default()).await
+}
+
+async fn start_with(relay: Option<Relay>, tunnels: Tunnels) -> Server {
     let id = Identity::generate();
-    let tunnels = Tunnels::default();
     loop {
         let listener = SignalListener::bind(any_local(), &id).unwrap();
         let addr = listener.local_addr();
@@ -227,4 +230,35 @@ async fn stalled_reader_does_not_block_its_sends() {
     stop.store(true, Ordering::Relaxed);
     flood.join().unwrap();
     assert_eq!(got.ok().as_deref(), Some(&b"input"[..]));
+}
+
+/// A raw signal tunnel (no QUIC on it); dropping it closes the TCP stream at once.
+async fn raw_tunnel(s: &Server) -> (featherdesk_net::TunnelRead, featherdesk_net::TunnelWrite) {
+    tunnel_connect(s.addr, s.fp, TunnelOpen::Signal).await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tunnels_over_per_ip_cap_are_closed() {
+    let s = start_with(None, Tunnels::with_caps(2, 100)).await;
+    let a = tcp_link(&s).await;
+    register(&a).await;
+    let b = raw_tunnel(&s).await;
+    let over = TcpStream::connect(s.addr).await.unwrap();
+    assert!(closed_within(over, Duration::from_secs(1)).await, "a third tunnel from one IP stayed open");
+    drop(b);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let c = tcp_link(&s).await;
+    register(&c).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tunnels_over_total_cap_are_closed() {
+    let s = start_with(None, Tunnels::with_caps(100, 1)).await;
+    let a = raw_tunnel(&s).await;
+    let over = TcpStream::connect(s.addr).await.unwrap();
+    assert!(closed_within(over, Duration::from_secs(1)).await, "a tunnel over the total cap stayed open");
+    drop(a);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let c = tcp_link(&s).await;
+    register(&c).await;
 }

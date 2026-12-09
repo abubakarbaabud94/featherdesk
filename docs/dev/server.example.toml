@@ -15,3 +15,21 @@ relay_listen = "127.0.0.1:47101"
 # for networks that block UDP. Their sessions then use the relay above. In
 # production use port 443 for `listen`, so both UDP 443 and TCP 443 are open.
 tcp_fallback = true
+
+# Safeguards for a public server. Every line may be left out (these are the
+# defaults). "Per day" means the last 24 hours.
+[limits]
+# GitHub accounts younger than this cannot log in.
+min_account_age_days = 30
+# Requests (a code entered that reaches someone) per account per day.
+requests_per_day = 50
+# Minutes of relayed sessions per account per day. Checked when a session is
+# allowed; after that, sessions get no relay and work only directly.
+relay_minutes_per_day = 120
+# GitHub logins started from one IP address per hour.
+logins_per_ip_per_hour = 10
+# Open TCP tunnels from one IP address, and in total.
+tunnels_per_ip = 32
+max_tunnels = 1000
+# Days the metadata log (who, when, how long, path, bytes) and reports are kept.
+log_retention_days = 90

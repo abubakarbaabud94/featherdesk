@@ -94,6 +94,17 @@ function Start-FdController([string]$Repo, [string]$Log, [string]$Fp, [string]$C
   } finally { $env:APPDATA = $saved }
 }
 
+# Runs an admin command on the e2e server's database (see docs/dev/admin.md);
+# returns its output, standard error included.
+function Invoke-FdAdmin([string]$Repo, [string]$Log, [string[]]$Arguments) {
+  $exe = "$Repo\target\fake-github\release\featherdesk-server.exe"
+  $saved = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
+  try { $out = & $exe --config "$Log\server.toml" @Arguments 2>&1 | ForEach-Object { "$_" } }
+  finally { $ErrorActionPreference = $saved }
+  ($out | Out-String).Trim()
+}
+
 # The client's request dialog, waiting up to $TimeoutS; [IntPtr]::Zero if none.
 function Find-FdRequest([int]$TimeoutS = 5) {
   $deadline = (Get-Date).AddSeconds($TimeoutS)

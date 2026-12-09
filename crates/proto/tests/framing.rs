@@ -118,6 +118,7 @@ fn all_signals() -> Vec<Signal> {
         Signal::LoginFailed { reason: "expired".into() },
         Signal::NoSuchCode,
         Signal::Busy,
+        Signal::Refused { reason: "limit".into() },
         Signal::ClientPake { pake: vec![6; 33], confirm: [7; 32], fingerprint: [8; 32] },
         Signal::Allowed { addrs: addrs.clone(), relay: Some(RelayTicket { port: 47101, token: [9; 16] }) },
         Signal::Allowed { addrs: addrs.clone(), relay: None },
@@ -129,8 +130,8 @@ fn all_signals() -> Vec<Signal> {
 }
 
 #[test]
-fn signal_version_is_2() {
-    assert_eq!(SIGNAL_VERSION, 2);
+fn signal_version_is_3() {
+    assert_eq!(SIGNAL_VERSION, 3);
 }
 
 #[test]

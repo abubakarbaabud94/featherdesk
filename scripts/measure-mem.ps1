@@ -10,12 +10,14 @@ param(
     [double]$LimitMB = 0
 )
 
+# The performance class, not Get-Counter: counter names are translated on
+# non-English Windows, class and property names are not. Instance "name" is
+# the first process of that name, as Get-Counter's "\Process(name)" was.
 $samples = @()
 for ($i = 0; $i -lt $Seconds; $i++) {
-    $c = Get-Counter "\Process($Name)\Working Set - Private" -ErrorAction SilentlyContinue
-    if ($c) {
-        $mb = ($c.CounterSamples | Measure-Object CookedValue -Sum).Sum / 1MB
-        $samples += $mb
+    $p = Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -Filter "Name='$Name'" -ErrorAction SilentlyContinue
+    if ($p) {
+        $samples += [double]$p.WorkingSetPrivate / 1MB
     }
     Start-Sleep -Seconds 1
 }
@@ -24,7 +26,8 @@ if ($samples.Count -eq 0) {
     exit 2
 }
 $stats = $samples | Measure-Object -Minimum -Maximum -Average
-"{0}: min {1:N1} MB, avg {2:N1} MB, max {3:N1} MB ({4} samples)" -f $Name, $stats.Minimum, $stats.Average, $stats.Maximum, $samples.Count
+# Invariant culture: "86.0", whatever the Windows number format (mem-check reads it).
+[string]::Format([cultureinfo]::InvariantCulture, "{0}: min {1:F1} MB, avg {2:F1} MB, max {3:F1} MB ({4} samples)", $Name, $stats.Minimum, $stats.Average, $stats.Maximum, $samples.Count)
 if ($LimitMB -gt 0 -and $stats.Maximum -gt $LimitMB) {
     "over the limit of $LimitMB MB"
     exit 1

@@ -122,7 +122,15 @@ your server:
 - `featherdesk.exe` for helpers.
 
 Both find your server on their own when double-clicked. A host name works as well as
-an IP address. `SHA256SUMS.txt` lists each file's checksum.
+an IP address.
+
+Checksums:
+- `SHA256SUMS.txt` inside the zip lists each file's checksum.
+- `featherdesk-<version>-SHA256SUMS.txt` next to the zip lists the zip's checksum and
+  the same file checksums.
+
+Publish that second file somewhere other than the zip, for example in the release notes,
+so people can check their download against it.
 
 ## 8. Administration
 
@@ -144,5 +152,8 @@ sudo systemctl start featherdesk-server
 ```
 
 The database and the identity file stay, so the apps keep working. When a new version
-changes the protocol, rebuild the apps as well (step 7). Apps and server of different
-versions refuse to talk to each other.
+changes the protocol, rebuild the apps as well (step 7) and hand out both new copies
+together:
+- an app whose link protocol differs from the server's is refused when it connects;
+- a helper and a person whose apps are from different versions get as far as **Allow**,
+  and then the session fails.

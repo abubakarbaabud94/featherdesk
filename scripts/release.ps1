@@ -2,7 +2,8 @@
 .SYNOPSIS
   Builds featherdesk for one server and packages it in dist\: the two apps with
   that server built in (double-click and go), the server, the docs, the
-  licenses, SHA256SUMS.txt and a zip. Nothing is uploaded anywhere.
+  licenses, SHA256SUMS.txt and a zip, plus a checksum file next to the zip to
+  publish apart from it (e.g. in the release notes). Nothing is uploaded anywhere.
 .EXAMPLE
   .\scripts\release.ps1 -Server featherdesk.example.org:443 -Fingerprint 0123...cdef
 #>
@@ -45,10 +46,16 @@ Get-ChildItem $dir -File | Where-Object Name -ne "SHA256SUMS.txt" | Sort-Object 
 $zip = Join-Path $Out "$name-windows-x64.zip"
 Remove-Item $zip -ErrorAction SilentlyContinue
 Compress-Archive -Path $dir -DestinationPath $zip
+# The same checksums plus the zip's, outside the zip: a tampered zip could carry
+# a matching SHA256SUMS.txt inside, so this copy is published separately.
+$sums = Join-Path $Out "$name-SHA256SUMS.txt"
+@("$((Get-FileHash $zip -Algorithm SHA256).Hash.ToLower())  $(Split-Path $zip -Leaf)") + (Get-Content "$dir\SHA256SUMS.txt") |
+  Set-Content $sums -Encoding ascii
 
 "server: $Server"
 foreach ($exe in "featherdesk-client.exe", "featherdesk.exe", "featherdesk-server.exe") {
   "{0}: {1:N0} KB" -f $exe, ((Get-Item "$dir\$exe").Length / 1KB)
 }
 "zip: $zip"
+"checksums to publish: $sums"
 if ((Get-Item "$dir\featherdesk-client.exe").Length -gt 5MB) { "featherdesk-client.exe is over 5 MB"; exit 1 }

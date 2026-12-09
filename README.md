@@ -48,8 +48,11 @@ To choose, set `FEATHERDESK_LANG=en` or `FEATHERDESK_LANG=id`.
 
 The exes are not code-signed yet, so Windows SmartScreen may stop them the first time.
 Click **More info**, then **Run anyway**. Some antivirus programs also flag remote-desktop
-tools in general. To check that your copy is the one released, compare its checksum
-with `SHA256SUMS.txt` (in PowerShell: `Get-FileHash featherdesk-client.exe`).
+tools in general.
+
+To check that your copy is the one released, compare its checksum with the checksums
+published with the release, not with the copy inside the zip. In PowerShell:
+`Get-FileHash featherdesk-client.exe`.
 
 ## How it works
 
@@ -87,7 +90,9 @@ account from the command line: `featherdesk-server --config <file> block <user>`
 
 ## Limitations
 
-- **One monitor at a time.** The helper picks which one in the window menu.
+- **One monitor at a time.** The helper picks which one in the window menu. Only
+  monitors driven by the main graphics card are listed; on some laptops with two
+  graphics cards, an external monitor on the second card cannot be viewed yet.
 - **IPv4 only.** Two different networks need a server both can reach.
 - **The relay's UDP port.** A network that lets UDP reach the server but blocks the
   relay's UDP port is not detected yet: the session fails when no direct path works.
@@ -109,6 +114,11 @@ account from the command line: `featherdesk-server --config <file> block <user>`
 ```powershell
 cargo build --release
 ```
+
+These builds have no server built in. Start them with
+`--server <host:port> --server-fingerprint <64 hex>`, or set `FEATHERDESK_SERVER` and
+`FEATHERDESK_SERVER_FINGERPRINT` when building, as `scripts\release.ps1` does. Both go
+together: give both or neither.
 
 Tests: `cargo test --workspace --features featherdesk-server/fake-github`. The
 end-to-end scripts in `scripts\` run everything on one PC (`docs/dev/session-test.md`).

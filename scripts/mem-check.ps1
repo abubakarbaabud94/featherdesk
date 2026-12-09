@@ -20,8 +20,8 @@ $script:FdFailed = $false
 # Highest private working set of $Name over $Seconds, in MB.
 function Measure-FdMax([string]$Name) {
   $line = & "$PSScriptRoot\measure-mem.ps1" -Name $Name -Seconds $Seconds
-  if ($line -notmatch 'max ([\d.,]+) MB') { throw "measure-mem: $line" }
-  [double]($Matches[1] -replace ',', '')
+  if ($line -notmatch 'max ([\d.]+) MB') { throw "measure-mem: $line" }
+  [double]::Parse($Matches[1], [cultureinfo]::InvariantCulture)
 }
 
 function Write-FdRow([string]$What, [double]$Mb, [double]$Target) {

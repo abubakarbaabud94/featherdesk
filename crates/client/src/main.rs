@@ -1,3 +1,4 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! featherdesk-client: shares this screen with one controller.
 //!
 //! `featherdesk-client --server <host:port> --server-fingerprint <hex>`
@@ -18,13 +19,13 @@ mod signal;
 mod text;
 mod ui;
 
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use featherdesk_net::{Fingerprint, Peer, Session, SignalLink};
+use featherdesk_net::{Fingerprint, Peer, Session, SignalLink, builtin};
 use featherdesk_platform::windows::{D3DDevice, DxgiCapturer, Injector, MfEncoder, list_monitors, set_dpi_aware};
 use featherdesk_platform::{Capturer, Rect};
 use featherdesk_proto::{Message, MonitorInfo, Signal};
@@ -88,9 +89,11 @@ struct Args {
 }
 
 fn main() {
+    featherdesk_platform::windows::attach_parent_console();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     if let Err(e) = run() {
         eprintln!("featherdesk-client: {e:#}");
+        featherdesk_platform::windows::error_box(&format!("{e:#}"));
         std::process::exit(1);
     }
 }
@@ -107,19 +110,16 @@ fn parse_args() -> Result<Args> {
             "--server-fingerprint" => fingerprint = Some(args.next().context("--server-fingerprint needs <64 hex>")?),
             "--force-tcp" => force_tcp = true,
             "-h" | "--help" => {
-                println!("{USAGE}");
+                println!("{USAGE}{}", builtin::usage_note());
                 std::process::exit(0);
             }
             other => bail!("unknown argument: {other}\n{USAGE}"),
         }
     }
-    let server = server.with_context(|| format!("--server is required\n{USAGE}"))?;
-    let fingerprint = fingerprint.with_context(|| format!("--server-fingerprint is required\n{USAGE}"))?;
-    let server = server
-        .to_socket_addrs()
-        .with_context(|| format!("bad server address: {server}"))?
-        .next()
-        .with_context(|| format!("no address for {server}"))?;
+    let no_server = || text::tr(text::lang(), text::T::NoServer);
+    let server = builtin::pick(server, builtin::SERVER).with_context(no_server)?;
+    let fingerprint = builtin::pick(fingerprint, builtin::SERVER_FINGERPRINT).with_context(no_server)?;
+    let server = builtin::resolve_v4(&server).with_context(|| format!("bad server address: {server}"))?;
     let fingerprint = fingerprint.parse().context("bad --server-fingerprint")?;
     Ok(Args { server, fingerprint, force_tcp })
 }

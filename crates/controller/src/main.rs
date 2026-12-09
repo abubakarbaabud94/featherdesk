@@ -1,3 +1,4 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! featherdesk: shows and controls a client's screen.
 //!
 //! `featherdesk --server <host:port> --server-fingerprint <64 hex> [--code "<code>"]`
@@ -13,14 +14,14 @@ mod login;
 mod start_ui;
 mod window;
 
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::SocketAddr;
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use connect::Outcome;
-use featherdesk_net::{Fingerprint, Peer, Session};
+use featherdesk_net::{Fingerprint, Peer, Session, builtin};
 use featherdesk_platform::windows::{D3DDevice, GpuFrame, MfDecoder, Renderer, set_dpi_aware};
 use featherdesk_platform::{Decoder, Size};
 use featherdesk_proto::{GoneReason, InputEvent, Message, MonitorInfo, MouseButton, SessionCode, VideoFrame};
@@ -65,12 +66,16 @@ struct Args {
 }
 
 fn main() {
+    featherdesk_platform::windows::attach_parent_console();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     if let Err(e) = run() {
         eprintln!("featherdesk: {e:#}");
+        featherdesk_platform::windows::error_box(&format!("{e:#}"));
         std::process::exit(1);
     }
 }
+
+const NO_SERVER: &str = "This copy of featherdesk has no server set: start it with --server <host:port> --server-fingerprint <64 hex>.";
 
 const USAGE: &str = "usage: featherdesk --server <host:port> --server-fingerprint <64 hex> [--code \"<code>\"] [--force-relay] [--force-tcp]\n       featherdesk --logout\n  --force-relay  connect through the server's relay even if a direct path works (for tests)\n  --force-tcp    carry everything over TCP, as when UDP is blocked (for tests)";
 
@@ -92,19 +97,15 @@ fn parse_args() -> Result<Option<Args>> {
                 return Ok(None);
             }
             "-h" | "--help" => {
-                println!("{USAGE}");
+                println!("{USAGE}{}", builtin::usage_note());
                 std::process::exit(0);
             }
             other => bail!("unknown argument: {other}\n{USAGE}"),
         }
     }
-    let server = server.with_context(|| format!("--server is required\n{USAGE}"))?;
-    let fp = fp.with_context(|| format!("--server-fingerprint is required\n{USAGE}"))?;
-    let server = server
-        .to_socket_addrs()
-        .with_context(|| format!("bad server address: {server}"))?
-        .next()
-        .with_context(|| format!("no address for {server}"))?;
+    let server = builtin::pick(server, builtin::SERVER).context(NO_SERVER)?;
+    let fp = builtin::pick(fp, builtin::SERVER_FINGERPRINT).context(NO_SERVER)?;
+    let server = builtin::resolve_v4(&server).with_context(|| format!("bad server address: {server}"))?;
     let code = code.map(|c| c.parse::<SessionCode>().with_context(|| format!("bad code: {c}"))).transpose()?;
     Ok(Some(Args { server, fingerprint: fp.parse().context("bad --server-fingerprint")?, code, force_relay, force_tcp }))
 }

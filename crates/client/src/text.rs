@@ -48,6 +48,7 @@ pub enum T {
 }
 
 impl T {
+    #[cfg(test)]
     pub const ALL: &[T] = &[
         T::Connecting,
         T::TellCode,

@@ -12,7 +12,7 @@ use featherdesk_server::relay::{Relay, Usage};
 use featherdesk_server::config::Limits;
 use featherdesk_server::rendezvous::{serve_limited, serve_on, session_summary};
 use featherdesk_server::tcp::Tunnels;
-use featherdesk_server::store::Store;
+use featherdesk_server::store::{Ended, SessionPath, Store};
 
 struct Server {
     addr: SocketAddr,
@@ -408,4 +408,78 @@ async fn login_rate_limited_per_ip() {
     assert!(matches!(try_login(&s).await, Signal::LoggedIn { .. }));
     let Signal::LoginFailed { reason } = try_login(&s).await else { panic!("expected LoginFailed") };
     assert_eq!(reason, "too many logins from your network; try again in an hour");
+}
+
+fn fake_id(s: &Server) -> u64 {
+    s.store.lock().unwrap().find_user("fake-helper").unwrap().expect("logged in once").0
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn request_limit_refuses_connect() {
+    let s = start_limited(Limits { requests_per_day: 1, ..Limits::default() }, None);
+    let (cli, ctl, req) = confirmed(&s, vec![]).await;
+    cli.send(&Signal::Answer { req, allow: false, addrs: vec![] }).await.unwrap();
+    assert_eq!(recv(&ctl).await, Signal::Denied);
+    let (_, id) = client(&s).await;
+    let (pake, msg) = ControllerPake::start(&SessionCode { id, secret: SECRET });
+    ctl.send(&Signal::Connect { id, pake: msg, addrs: vec![] }).await.unwrap();
+    let Signal::Refused { reason } = recv(&ctl).await else { panic!("expected Refused") };
+    assert!(reason.contains("limit of 1"), "{reason}");
+    assert!(tokio::time::timeout(Duration::from_millis(500), cli.recv()).await.is_err(), "the client heard something");
+    drop(pake);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn blocked_controller_is_refused_at_connect() {
+    let s = start_limited(Limits::default(), None);
+    let (cli, id) = client(&s).await;
+    let ctl = controller(&s).await;
+    let fid = fake_id(&s);
+    s.store.lock().unwrap().set_blocked(fid, true).unwrap();
+    let (pake, msg) = ControllerPake::start(&SessionCode { id, secret: SECRET });
+    ctl.send(&Signal::Connect { id, pake: msg, addrs: vec![] }).await.unwrap();
+    assert_eq!(recv(&ctl).await, Signal::Refused { reason: "this GitHub account is blocked on this server".into() });
+    assert!(tokio::time::timeout(Duration::from_millis(500), cli.recv()).await.is_err(), "the client heard something");
+    drop(pake);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn no_relay_ticket_after_relay_minutes() {
+    let relay = Relay::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let s = start_limited(Limits { relay_minutes_per_day: 1, ..Limits::default() }, Some(relay));
+    let (cli, ctl, req) = confirmed(&s, vec![]).await;
+    let fid = fake_id(&s);
+    let now = featherdesk_server::store::now();
+    s.store.lock().unwrap().log_request(fid, now, &Ended::Allowed { secs: 60, path: SessionPath::Relay, bytes: 1 }).unwrap();
+    cli.send(&Signal::Answer { req, allow: true, addrs: vec![] }).await.unwrap();
+    assert!(matches!(recv(&ctl).await, Signal::Allowed { relay: None, .. }));
+    assert!(matches!(recv(&cli).await, Signal::Punch { relay: None, .. }));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn requests_are_logged() {
+    let s = start_limited(Limits::default(), None);
+    // Denied.
+    let (cli, ctl, req) = confirmed(&s, vec![]).await;
+    cli.send(&Signal::Answer { req, allow: false, addrs: vec![] }).await.unwrap();
+    assert_eq!(recv(&ctl).await, Signal::Denied);
+    // Wrong code: the client abandons.
+    let (cli2, id2) = client(&s).await;
+    let (pake, msg) = ControllerPake::start(&SessionCode { id: id2, secret: SECRET });
+    ctl.send(&Signal::Connect { id: id2, pake: msg, addrs: vec![] }).await.unwrap();
+    let Signal::Request { req: req2, .. } = recv(&cli2).await else { panic!("expected Request") };
+    cli2.send(&Signal::Abandon { req: req2 }).await.unwrap();
+    assert_eq!(recv(&ctl).await, Signal::Gone { reason: GoneReason::WrongCode });
+    drop(pake);
+    // Allowed, then over.
+    let (cli3, ctl3, req3) = confirmed(&s, vec![]).await;
+    cli3.send(&Signal::Answer { req: req3, allow: true, addrs: vec![] }).await.unwrap();
+    assert!(matches!(recv(&ctl3).await, Signal::Allowed { .. }));
+    cli3.send(&Signal::SessionOver { req: req3 }).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let fid = fake_id(&s);
+    let rows = s.store.lock().unwrap().recent_sessions(fid, 20).unwrap();
+    let outcomes: Vec<&str> = rows.iter().map(|r| r.outcome.as_str()).collect();
+    assert_eq!(outcomes, ["allowed", "wrong code", "denied"]);
+    assert_eq!(rows[0].path.as_deref(), Some("direct"));
 }

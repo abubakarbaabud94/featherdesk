@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
 use featherdesk_net::{ControllerPake, Fingerprint, Peer, Secret, Session, SignalLink};
-use featherdesk_proto::{GoneReason, MAX_CANDIDATES, RelayTicket, SessionCode, Signal};
+use featherdesk_proto::{GoneReason, MAX_CANDIDATES, RelayTicket, SessionCode, Signal, TunnelOpen};
 
 #[derive(Debug)]
 pub enum Outcome {
@@ -26,8 +26,12 @@ pub enum Outcome {
 }
 
 /// This controller's local candidate: the address it reaches the server
-/// from, on its socket's port (the server adds the address it sees).
+/// from, on its socket's port (the server adds the address it sees). None
+/// over a TCP tunnel: there is no UDP socket to reach.
 fn own_candidates(link: &SignalLink) -> Vec<SocketAddr> {
+    if link.is_tunnel() {
+        return vec![];
+    }
     match link.local_ip() {
         Some(ip) if ip.is_ipv4() => vec![SocketAddr::new(ip, link.local_port())],
         _ => vec![],
@@ -99,18 +103,30 @@ pub async fn run(link: &SignalLink, code: SessionCode) -> Result<Outcome> {
 
 pub const DIRECT_WAIT: Duration = Duration::from_secs(3);
 pub const RELAY_WAIT: Duration = Duration::from_secs(5);
+pub const TCP_WAIT: Duration = Duration::from_secs(5);
+
+/// The server, as the user gave it: its address (UDP and TCP) and certificate.
+#[derive(Debug, Clone, Copy)]
+pub struct ServerAddr {
+    pub addr: SocketAddr,
+    pub fp: Fingerprint,
+}
 
 /// How the session reached the client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Path {
     Direct(SocketAddr),
     Relay,
+    TcpRelay,
 }
 
+/// Connects to the allowed client: directly, else through the server's UDP
+/// relay, else through its TCP relay. A peer on a TCP tunnel (no UDP) goes
+/// straight to the TCP relay.
 #[allow(clippy::too_many_arguments)]
 pub async fn establish(
     peer: &Peer,
-    server_ip: IpAddr,
+    server: &ServerAddr,
     addrs: &[SocketAddr],
     relay: Option<RelayTicket>,
     client_fp: Fingerprint,
@@ -118,7 +134,7 @@ pub async fn establish(
     force_relay: bool,
     status: &dyn Fn(&str),
 ) -> Result<(Session, Path)> {
-    if !force_relay && !addrs.is_empty() {
+    if !peer.is_tunnel() && !force_relay && !addrs.is_empty() {
         // Our first packets towards them open our side of the NAT.
         peer.punch(addrs);
         match tokio::time::timeout(DIRECT_WAIT, race(peer, addrs, client_fp, *auth)).await {
@@ -133,7 +149,45 @@ pub async fn establish(
     let Some(ticket) = relay else {
         bail!("cannot reach the other computer, and the server offers no relay")
     };
-    status("Connecting through the server\u{2026}");
+    if !peer.is_tunnel() {
+        status("Connecting through the server\u{2026}");
+        match udp_relay(peer, server.addr.ip(), ticket, client_fp, auth).await {
+            Ok(session) => return Ok((session, Path::Relay)),
+            Err(e) => log::info!("UDP relay failed: {e:#}"),
+        }
+    }
+    status("Connecting through the server (TCP)\u{2026}");
+    let through = async {
+        let tunnel = Peer::tunnel(
+            server.addr,
+            server.fp,
+            TunnelOpen::Relay {
+                token: ticket.token,
+            },
+        )
+        .await?;
+        let session = tunnel.connect(server.addr, client_fp).await?;
+        session.authenticate(auth).await?;
+        Ok::<_, anyhow::Error>(session)
+    };
+    match tokio::time::timeout(TCP_WAIT, through).await {
+        Ok(Ok(session)) => {
+            log::info!("connected through the TCP relay");
+            Ok((session, Path::TcpRelay))
+        }
+        Ok(Err(e)) => Err(e.context("cannot reach the other computer, even through the server")),
+        Err(_) => bail!("cannot reach the other computer, even through the server"),
+    }
+}
+
+/// Binds to the UDP relay at `server_ip` and connects through it.
+async fn udp_relay(
+    peer: &Peer,
+    server_ip: IpAddr,
+    ticket: RelayTicket,
+    client_fp: Fingerprint,
+    auth: &Secret,
+) -> Result<Session> {
     let relay_addr = SocketAddr::new(server_ip, ticket.port);
     let through = async {
         let binding = async {
@@ -157,10 +211,13 @@ pub async fn establish(
     match tokio::time::timeout(RELAY_WAIT, through).await {
         Ok(Ok(session)) => {
             log::info!("connected through the relay");
-            Ok((session, Path::Relay))
+            Ok(session)
         }
-        Ok(Err(e)) => Err(e.context("cannot reach the other computer, even through the server")),
-        Err(_) => bail!("cannot reach the other computer, even through the server"),
+        Ok(Err(e)) => Err(e),
+        Err(_) => bail!(
+            "no answer through the UDP relay within {} s",
+            RELAY_WAIT.as_secs()
+        ),
     }
 }
 
@@ -208,8 +265,9 @@ mod tests {
     use featherdesk_proto::{Message, RelayTicket};
     use featherdesk_server::github::FakeGitHub;
     use featherdesk_server::relay::Relay;
-    use featherdesk_server::rendezvous::serve_on;
+    use featherdesk_server::rendezvous::{serve_on, serve_with};
     use featherdesk_server::store::Store;
+    use featherdesk_server::tcp::{TcpFront, Tunnels};
     use std::time::Instant;
 
     const SECRET: [u8; 4] = *b"K7QX";
@@ -349,6 +407,157 @@ mod tests {
 
     const DEAD: &str = "192.0.2.1:9"; // TEST-NET-1: never answers
 
+    /// A server address for tests that never reach its TCP front.
+    fn local_server() -> ServerAddr {
+        ServerAddr {
+            addr: local(1),
+            fp: Fingerprint([0; 32]),
+        }
+    }
+
+    /// A relay with one allocation (client bound by UDP) and a TCP front
+    /// serving it. The ticket names `udp_port` as the relay's UDP port.
+    async fn tcp_relay_setup(
+        cli: &Peer,
+        udp_port: Option<u16>,
+    ) -> (Relay, u64, RelayTicket, ServerAddr) {
+        let relay = Relay::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let al = relay.allocate();
+        cli.relay_bind(relay.local_addr(), &al.client);
+        let id = Identity::generate();
+        // The signal pipe is not used here.
+        let front = TcpFront::bind(
+            local(0),
+            &id,
+            local(1),
+            Some(relay.clone()),
+            Tunnels::default(),
+        )
+        .await
+        .unwrap();
+        let ticket = RelayTicket {
+            port: udp_port.unwrap_or(relay.local_addr().port()),
+            token: al.controller,
+        };
+        (
+            relay,
+            al.id,
+            ticket,
+            ServerAddr {
+                addr: front.local_addr(),
+                fp: id.fingerprint(),
+            },
+        )
+    }
+
+    /// Sends a message each way over a new session pair.
+    async fn talk(mine: &Session, theirs: &Session) {
+        mine.send(&Message::RequestKeyframe).await.unwrap();
+        assert_eq!(theirs.recv().await.unwrap(), Some(Message::RequestKeyframe));
+        theirs.send(&Message::InputBlocked).await.unwrap();
+        assert_eq!(mine.recv().await.unwrap(), Some(Message::InputBlocked));
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_tcp_relay_when_udp_relay_is_dead() {
+        let auth = Secret::generate();
+        let (cli, fp, accepting) = client_peer(auth);
+        // A UDP port that takes datagrams and never answers.
+        let dead = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (relay, id, ticket, server) =
+            tcp_relay_setup(&cli, Some(dead.local_addr().unwrap().port())).await;
+        let said = Mutex::new(Vec::<String>::new());
+        let (session, path) =
+            establish(&any(), &server, &[], Some(ticket), fp, &auth, false, &|s| {
+                said.lock().unwrap().push(s.to_string())
+            })
+            .await
+            .unwrap();
+        assert_eq!(path, Path::TcpRelay);
+        talk(&session, &accepting.await.unwrap().unwrap()).await;
+        assert!(relay.usage(id).unwrap().tcp);
+        assert!(
+            said.lock()
+                .unwrap()
+                .iter()
+                .any(|s| s == "Connecting through the server (TCP)\u{2026}"),
+            "{said:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tunnel_peer_goes_straight_to_tcp_relay() {
+        let auth = Secret::generate();
+        let (cli, fp, accepting) = client_peer(auth);
+        let good = local(cli.local_addr().port());
+        let (_relay, _id, ticket, server) = tcp_relay_setup(&cli, None).await;
+        let me = Peer::tunnel(
+            server.addr,
+            server.fp,
+            featherdesk_proto::TunnelOpen::Signal,
+        )
+        .await
+        .unwrap();
+        let start = Instant::now();
+        let (_session, path) = establish(
+            &me,
+            &server,
+            &[good],
+            Some(ticket),
+            fp,
+            &auth,
+            false,
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(path, Path::TcpRelay);
+        assert!(start.elapsed() < DIRECT_WAIT, "took {:?}", start.elapsed());
+        assert!(accepting.await.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn udp_client_tcp_controller_session() {
+        let auth = Secret::generate();
+        let (cli, fp, accepting) = client_peer(auth);
+        let (_relay, _id, ticket, server) = tcp_relay_setup(&cli, None).await;
+        let me = Peer::tunnel(
+            server.addr,
+            server.fp,
+            featherdesk_proto::TunnelOpen::Signal,
+        )
+        .await
+        .unwrap();
+        let (session, _) = establish(&me, &server, &[], Some(ticket), fp, &auth, false, &|_| {})
+            .await
+            .unwrap();
+        talk(&session, &accepting.await.unwrap().unwrap()).await;
+    }
+
+    #[tokio::test]
+    async fn own_candidates_empty_on_tunnel() {
+        let id = Identity::generate();
+        let tunnels = Tunnels::default();
+        let listener = SignalListener::bind("127.0.0.1:0".parse().unwrap(), &id).unwrap();
+        let signal = listener.local_addr();
+        let front = TcpFront::bind(local(0), &id, signal, None, tunnels.clone())
+            .await
+            .unwrap();
+        tokio::spawn(serve_with(
+            listener,
+            Arc::new(FakeGitHub),
+            Arc::new(Mutex::new(Store::open_in_memory().unwrap())),
+            None,
+            tunnels,
+        ));
+        let (_peer, tcp) = Peer::reach(front.local_addr(), id.fingerprint(), true)
+            .await
+            .unwrap();
+        assert!(own_candidates(&tcp).is_empty());
+        let udp = connect_signal(signal, id.fingerprint()).await.unwrap();
+        assert_eq!(own_candidates(&udp).len(), 1);
+    }
+
     #[tokio::test]
     async fn direct_race_picks_reachable_address() {
         let auth = Secret::generate();
@@ -358,7 +567,7 @@ mod tests {
         let start = Instant::now();
         let (session, path) = establish(
             &any(),
-            "127.0.0.1".parse().unwrap(),
+            &local_server(),
             &addrs,
             None,
             fp,
@@ -412,7 +621,7 @@ mod tests {
         let start = Instant::now();
         let (session, path) = establish(
             &any(),
-            "127.0.0.1".parse().unwrap(),
+            &local_server(),
             &[DEAD.parse().unwrap()],
             Some(ticket),
             fp,
@@ -462,7 +671,7 @@ mod tests {
         let start = Instant::now();
         let (_session, path) = establish(
             &any(),
-            "127.0.0.1".parse().unwrap(),
+            &local_server(),
             &[good],
             Some(ticket),
             fp,
@@ -487,7 +696,7 @@ mod tests {
         let start = Instant::now();
         let r = establish(
             &any(),
-            "127.0.0.1".parse().unwrap(),
+            &local_server(),
             &[DEAD.parse().unwrap()],
             None,
             Fingerprint([1; 32]),
@@ -516,7 +725,7 @@ mod tests {
             let good = local(cli.local_addr().port());
             let (mine, _) = establish(
                 &any(),
-                "127.0.0.1".parse().unwrap(),
+                &local_server(),
                 &[good, good],
                 None,
                 fp,
@@ -550,7 +759,7 @@ mod tests {
         addrs.push(local(cli.local_addr().port()));
         let r = establish(
             &any(),
-            "127.0.0.1".parse().unwrap(),
+            &local_server(),
             &addrs,
             None,
             fp,

@@ -49,7 +49,14 @@ async fn pairing_relay(id: &Identity) -> (SocketAddr, Arc<Mutex<Vec<TunnelOpen>>
 /// A stand-in server: QUIC signal listener on UDP port P, and on TCP port P a
 /// front that pipes `Signal` tunnels to it through a local UDP socket.
 async fn signal_server(id: &Identity) -> SocketAddr {
-    let listener = SignalListener::bind(any_local(), id).unwrap();
+    // The same port number over UDP and TCP. Windows reserves some TCP port
+    // ranges, so take a TCP port first and retry if UDP has it taken.
+    let (tcp, listener) = loop {
+        let tcp = TcpListener::bind(any_local()).await.unwrap();
+        if let Ok(l) = SignalListener::bind(tcp.local_addr().unwrap(), id) {
+            break (tcp, l);
+        }
+    };
     let addr = listener.local_addr();
     tokio::spawn(async move {
         while let Ok(link) = listener.accept().await {
@@ -59,7 +66,6 @@ async fn signal_server(id: &Identity) -> SocketAddr {
             });
         }
     });
-    let tcp = TcpListener::bind(addr).await.unwrap();
     let acceptor = TunnelAcceptor::new(id).unwrap();
     tokio::spawn(async move {
         loop {
@@ -153,18 +159,8 @@ async fn dropped_tunnel_ends_session() {
     let _ = kill.send(());
     let start = Instant::now();
     let ends = async {
-        loop {
-            match ctl.recv().await {
-                Ok(Some(_)) => continue,
-                _ => break,
-            }
-        }
-        loop {
-            match cli.recv().await {
-                Ok(Some(_)) => continue,
-                _ => break,
-            }
-        }
+        while let Ok(Some(_)) = ctl.recv().await {}
+        while let Ok(Some(_)) = cli.recv().await {}
     };
     tokio::time::timeout(Duration::from_secs(12), ends).await.expect("both sides see the end");
     assert!(start.elapsed() < Duration::from_secs(12));

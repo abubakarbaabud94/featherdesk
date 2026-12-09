@@ -12,6 +12,7 @@ use featherdesk_proto::{GoneReason, MAX_CANDIDATES, Profile, RelayTicket, Signal
 use ring::rand::{SecureRandom, SystemRandom};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
+use crate::config::Limits;
 use crate::github::GitHub;
 use crate::login;
 use crate::relay::{Relay, Usage};
@@ -401,14 +402,43 @@ pub async fn serve_on(listener: SignalListener, gh: Arc<dyn GitHub>, store: Arc<
 
 /// `serve_on`, knowing which links come through the TCP front's `tunnels`.
 pub async fn serve_with(listener: SignalListener, gh: Arc<dyn GitHub>, store: Arc<Mutex<Store>>, relay: Option<Relay>, tunnels: Tunnels) {
+    serve_limited(listener, gh, store, relay, tunnels, Limits::default()).await
+}
+
+/// Logins started per IP over the last hour.
+#[derive(Clone, Default)]
+struct LoginRate(Arc<Mutex<HashMap<IpAddr, Vec<Instant>>>>);
+
+impl LoginRate {
+    /// Counts a login from `ip`; false if it is over `per_hour`.
+    fn admit(&self, ip: IpAddr, per_hour: u32) -> bool {
+        let hour = std::time::Duration::from_secs(3600);
+        let now = Instant::now();
+        let mut map = self.0.lock().unwrap();
+        map.retain(|_, v| {
+            v.retain(|t| now.duration_since(*t) < hour);
+            !v.is_empty()
+        });
+        let v = map.entry(ip).or_default();
+        if v.len() >= per_hour as usize {
+            return false;
+        }
+        v.push(now);
+        true
+    }
+}
+
+/// `serve_with`, with the safeguards in `limits`.
+pub async fn serve_limited(listener: SignalListener, gh: Arc<dyn GitHub>, store: Arc<Mutex<Store>>, relay: Option<Relay>, tunnels: Tunnels, limits: Limits) {
     let reg = Registry::new(store.clone(), relay, tunnels);
     let ips = ClientIps::default();
+    let logins = LoginRate::default();
     loop {
         let incoming = match listener.incoming().await {
             Ok(i) => i,
             Err(_) => return, // the listener closed
         };
-        let (reg, ips, gh, store) = (reg.clone(), ips.clone(), gh.clone(), store.clone());
+        let (reg, ips, gh, store, logins, limits) = (reg.clone(), ips.clone(), gh.clone(), store.clone(), logins.clone(), limits.clone());
         // Each handshake in its own task: a slow or silent peer holds up no one.
         tokio::spawn(async move {
             let link = match incoming.finish().await {
@@ -421,7 +451,13 @@ pub async fn serve_with(listener: SignalListener, gh: Arc<dyn GitHub>, store: Ar
             };
             match first {
                 Signal::Register => client_task(link, reg, ips).await,
-                m @ (Signal::Resume { .. } | Signal::StartLogin) => match login::run(&link, m, gh.as_ref(), &store).await {
+                Signal::StartLogin if !logins.admit(reg.seen(&link).0.ip(), limits.logins_per_ip_per_hour) => {
+                    log::info!("too many logins from {}", reg.seen(&link).0.ip());
+                    let reason = "too many logins from your network; try again in an hour".to_string();
+                    let _ = link.send(&Signal::LoginFailed { reason }).await;
+                    link.shutdown("login rate").await;
+                }
+                m @ (Signal::Resume { .. } | Signal::StartLogin) => match login::run(&link, m, gh.as_ref(), &store, limits.min_account_age_days).await {
                     Ok(Some((_user, profile))) => controller_task(link, profile, reg, ips).await,
                     Ok(None) => link.shutdown("login ended").await,
                     Err(e) => log::warn!("login: {e:#}"),

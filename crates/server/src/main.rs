@@ -8,7 +8,7 @@ use featherdesk_net::{Identity, SignalListener};
 use featherdesk_server::config::Config;
 use featherdesk_server::github::GitHub;
 use featherdesk_server::relay::Relay;
-use featherdesk_server::rendezvous::serve_with;
+use featherdesk_server::rendezvous::serve_limited;
 use featherdesk_server::tcp::{TcpFront, Tunnels};
 use featherdesk_server::store::Store;
 
@@ -75,12 +75,27 @@ fn run() -> Result<()> {
                 .with_context(|| format!("cannot listen on TCP {}", cfg.listen))?;
             println!("tcp on {}", front.local_addr());
         }
+        tokio::spawn(prune_daily(store.clone(), cfg.limits.log_retention_days));
         tokio::select! {
-            _ = serve_with(listener, gh, store, relay, tunnels) => {}
+            _ = serve_limited(listener, gh, store.clone(), relay, tunnels, cfg.limits.clone()) => {}
             _ = tokio::signal::ctrl_c() => log::info!("stopping"),
         }
         Ok(())
     })
+}
+
+/// Deletes log rows and reports older than `days`, now and once a day.
+async fn prune_daily(store: Arc<Mutex<Store>>, days: u32) {
+    let mut every = tokio::time::interval(std::time::Duration::from_secs(86_400));
+    loop {
+        every.tick().await;
+        let before = featherdesk_server::store::now() - i64::from(days) * 86_400;
+        match store.lock().unwrap().prune(before) {
+            Ok(0) => {}
+            Ok(n) => log::info!("pruned {n} old log rows"),
+            Err(e) => log::warn!("pruning the log: {e:#}"),
+        }
+    }
 }
 
 #[cfg(feature = "fake-github")]

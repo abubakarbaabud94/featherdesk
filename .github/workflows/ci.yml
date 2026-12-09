@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Server tests sign in through a fake GitHub (no network, no secrets).
+  FEATURES: featherdesk-server/fake-github
+
+jobs:
+  test:
+    name: Build and test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --workspace --all-targets --features $env:FEATURES --locked
+
+      # The hosted runner has no GPU and no interactive desktop, so the tests
+      # that capture the screen, encode or decode video, or inject input
+      # (featherdesk-platform's win_* tests and its video processor tests) run
+      # only on a real PC: cargo test there, plus the scripts\e2e-*.ps1 scripts.
+      - name: Test (everything but the platform crate)
+        run: cargo test --workspace --exclude featherdesk-platform --features $env:FEATURES --locked
+
+      - name: Test (platform tests that need no GPU or desktop)
+        run: "cargo test -p featherdesk-platform --lib --test geometry --test win_letterbox --locked -- --skip windows::vp::"
+
+      # Shown, not enforced yet: the code still has a few known warnings.
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --features $env:FEATURES --locked
+
+  release:
+    name: Release zip
+    runs-on: windows-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      # No server built in, as in the published release. Fails if the client
+      # exe is over its 5 MB budget.
+      - name: Build the release zip
+        run: .\scripts\release.ps1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: featherdesk-windows-x64
+          path: |
+            dist/*.zip
+            dist/*-SHA256SUMS.txt
+          if-no-files-found: error

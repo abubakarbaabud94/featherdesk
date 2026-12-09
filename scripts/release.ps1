@@ -49,7 +49,7 @@ New-Item -ItemType Directory -Force $dir | Out-Null
 foreach ($exe in "featherdesk-client.exe", "featherdesk.exe", "featherdesk-server.exe") {
   Copy-Item "$Repo\target\dist\release\$exe" $dir
 }
-foreach ($doc in "README.md", "LICENSE-MIT", "LICENSE-APACHE", "docs\self-host.md", "docs\dev\server.example.toml") {
+foreach ($doc in "README.md", "README.id.md", "LICENSE-MIT", "LICENSE-APACHE", "docs\self-host.md", "docs\dev\server.example.toml") {
   if (Test-Path "$Repo\$doc") { Copy-Item "$Repo\$doc" $dir } else { Write-Warning "missing $doc" }
 }
 Get-ChildItem $dir -File | Where-Object Name -ne "SHA256SUMS.txt" | Sort-Object Name | ForEach-Object {

@@ -2,6 +2,10 @@
 
 # featherdesk
 
+**English** · [Bahasa Indonesia](README.id.md)
+
+[![CI](https://github.com/abubakarbaabud94/featherdesk/actions/workflows/ci.yml/badge.svg)](https://github.com/abubakarbaabud94/featherdesk/actions/workflows/ci.yml)
+
 A featherweight, open-source, attended remote desktop for Windows, written in Rust.
 The person being helped runs one small exe and clicks **Allow**; the helper sees and
 controls their screen. No install, no background service, end-to-end encrypted.
@@ -141,6 +145,7 @@ together: give both or neither.
 
 Tests: `cargo test --workspace --features featherdesk-server/fake-github`. The
 end-to-end scripts in `scripts\` run everything on one PC (`docs/dev/session-test.md`).
+GitHub Actions builds and tests every push and pull request.
 
 Licensed under either of MIT or Apache-2.0, at your option. The logo (`assets/logo.svg`)
 is original artwork under the same licenses.

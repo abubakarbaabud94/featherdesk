@@ -47,8 +47,11 @@ pub fn run(store: &Store, args: &[String], out: &mut dyn Write) -> Result<()> {
             let (id, _) = user(1)?;
             for r in store.recent_sessions(id, 20)? {
                 write!(out, "{}  {}", format_utc(r.at), r.outcome)?;
-                if let Some(path) = r.path {
-                    write!(out, "  {path}  {} s  {:.1} MB", r.secs, r.bytes as f64 / 1e6)?;
+                match r.path {
+                    // A featherdesk 0.1 row, which still knew the path and bytes.
+                    Some(path) => write!(out, "  {path}  {} s  {:.1} MB", r.secs, r.bytes as f64 / 1e6)?,
+                    None if r.outcome == "allowed" => write!(out, "  {} s", r.secs)?,
+                    None => {}
                 }
                 writeln!(out)?;
             }
@@ -88,7 +91,7 @@ pub fn format_utc(secs: i64) -> String {
 mod tests {
     use super::*;
     use crate::github::GitHubUser;
-    use crate::store::{Ended, SessionPath};
+    use crate::store::Ended;
 
     fn store() -> Store {
         let s = Store::open_in_memory().unwrap();
@@ -141,8 +144,8 @@ mod tests {
     #[test]
     fn reports_lists_counts() {
         let s = store();
-        s.add_report(583231, "127.0.0.1".parse().unwrap()).unwrap();
-        s.add_report(583231, "127.0.0.1".parse().unwrap()).unwrap();
+        s.add_report(583231, "reporter").unwrap();
+        s.add_report(583231, "reporter").unwrap();
         s.set_blocked(583231, true).unwrap();
         let out = admin(&s, &["reports"]).unwrap();
         assert!(out.starts_with("@Octo (id 583231): 2 report(s), last "), "{out}");
@@ -153,10 +156,10 @@ mod tests {
     fn sessions_lists_newest_first() {
         let s = store();
         s.log_request(583231, 1_796_774_400, &Ended::Denied).unwrap();
-        s.log_request(583231, 1_796_774_460, &Ended::Allowed { secs: 36, path: SessionPath::TcpRelay, bytes: 17_900_000 }).unwrap();
+        s.log_request(583231, 1_796_774_460, &Ended::Allowed { secs: 36 }).unwrap();
         assert_eq!(
             admin(&s, &["sessions", "octo"]).unwrap(),
-            "2026-12-09 00:01 UTC  allowed  tcp relay  36 s  17.9 MB\n2026-12-09 00:00 UTC  denied\n"
+            "2026-12-09 00:01 UTC  allowed  36 s\n2026-12-09 00:00 UTC  denied\n"
         );
     }
 }

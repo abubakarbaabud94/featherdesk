@@ -1,20 +1,22 @@
 # featherdesk-server configuration. Copy to featherdesk-server.toml (git-ignored).
+# The server needs no open port: apps reach it through iroh by its ID, which
+# it prints at start ("server id: ...").
 
-# UDP address for the QUIC signal link.
-listen = "127.0.0.1:47100"
-# Created on first start; keep it, or apps must learn a new fingerprint.
-identity_file = "featherdesk-server.pem"
+# The server's secret key, created on first start. Keep it (and keep it
+# private): its public half is the server ID your apps are built with.
+secret_key_file = "featherdesk-server.key"
 # SQLite database (users, login tokens, reports).
 database = "featherdesk.db"
 # Client id of your GitHub OAuth app with Device Flow enabled (not a secret).
 github_client_id = "<your OAuth app client id>"
-# UDP address of the relay, used when the two apps cannot reach each other
-# directly. Leave it out to offer no relay. Apps reach it at the server's IP.
-relay_listen = "127.0.0.1:47101"
-# Also accept apps over TCP (TLS), on the same address and port as `listen`,
-# for networks that block UDP. Their sessions then use the relay above. In
-# production use port 443 for `listen`, so both UDP 443 and TCP 443 are open.
-tcp_fallback = true
+# Bind address of the server's socket; leave it out to use any address and a
+# random port (normal). Tests on one machine use "127.0.0.1:0".
+# bind = "127.0.0.1:0"
+# Relays for apps that cannot reach each other directly. Leave it out to use
+# n0's public relays; list your own relay URLs instead, or [] for none.
+# relays = ["https://relay.example.com"]
+# Publish the server's address so apps find it by its ID alone (default true).
+# address_lookup = true
 
 # Safeguards for a public server. Every line may be left out (these are the
 # defaults). "Per day" means the last 24 hours.
@@ -23,13 +25,9 @@ tcp_fallback = true
 min_account_age_days = 30
 # Requests (a code entered that reaches someone) per account per day.
 requests_per_day = 50
-# Minutes of relayed sessions per account per day. Checked when a session is
-# allowed; after that, sessions get no relay and work only directly.
-relay_minutes_per_day = 120
-# GitHub logins started from one IP address per hour.
-logins_per_ip_per_hour = 10
-# Open TCP tunnels from one IP address, and in total.
-tunnels_per_ip = 32
-max_tunnels = 1000
-# Days the metadata log (who, when, how long, path, bytes) and reports are kept.
+# GitHub logins started by one app (one iroh ID) per hour.
+logins_per_id_per_hour = 5
+# GitHub logins started per hour in total.
+logins_per_hour = 300
+# Days the metadata log (who, when, how long) and reports are kept.
 log_retention_days = 90

@@ -1,21 +1,19 @@
 //! `featherdesk-server --config <file>` serves; with an admin command after
 //! it (see `admin::USAGE`), it works on the database and exits.
 
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
-use featherdesk_net::{Identity, SignalListener};
+use featherdesk_net::{NetConfig, RelayUrl, Relays, SignalListener};
 use featherdesk_server::admin;
 use featherdesk_server::config::Config;
 use featherdesk_server::github::GitHub;
-use featherdesk_server::relay::Relay;
+use featherdesk_server::key::load_or_create_key;
 use featherdesk_server::rendezvous::serve_limited;
-use featherdesk_server::tcp::{TcpFront, Tunnels};
 use featherdesk_server::store::Store;
 
 fn main() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,iroh=warn,iroh_relay=warn,noq=warn,noq_proto=warn,tracing=warn")).init();
     if let Err(e) = run() {
         if e.downcast_ref::<admin::UsageError>().is_some() {
             eprintln!("{e}");
@@ -46,16 +44,16 @@ fn parse_args() -> Result<(String, Vec<String>)> {
     Ok((config.context("missing --config <file.toml>")?, command))
 }
 
-/// Loads the server identity, creating it on first start.
-fn load_identity(path: &Path) -> Result<Identity> {
-    if path.exists() {
-        let text = std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
-        return Ok(Identity::from_pem(&text)?);
-    }
-    let id = Identity::generate();
-    std::fs::write(path, id.to_pem()).with_context(|| format!("cannot write {}", path.display()))?;
-    log::info!("created a new server identity in {}", path.display());
-    Ok(id)
+/// The network settings of the config.
+fn net_config(cfg: &Config) -> Result<NetConfig> {
+    let relays = match &cfg.relays {
+        None => Relays::N0,
+        Some(list) if list.is_empty() => Relays::Off,
+        Some(list) => Relays::Custom(
+            list.iter().map(|u| u.parse::<RelayUrl>().with_context(|| format!("bad relay URL {u}"))).collect::<Result<Vec<_>>>()?,
+        ),
+    };
+    Ok(NetConfig { relays, lookup: cfg.address_lookup, bind: cfg.bind, ..NetConfig::default() })
 }
 
 fn run() -> Result<()> {
@@ -66,32 +64,22 @@ fn run() -> Result<()> {
         let store = Store::open(&cfg.database).with_context(|| format!("cannot open {}", cfg.database.display()))?;
         return admin::run(&store, &command, &mut std::io::stdout());
     }
-    let id = load_identity(&cfg.identity_file)?;
+    let key = load_or_create_key(&cfg.secret_key_file)?;
+    let net = net_config(&cfg)?;
     let store = Arc::new(Mutex::new(Store::open(&cfg.database).with_context(|| format!("cannot open {}", cfg.database.display()))?));
     let gh = github(&cfg)?;
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     rt.block_on(async {
-        let listener = SignalListener::bind(cfg.listen, &id).with_context(|| format!("cannot listen on {}", cfg.listen))?;
-        println!("fingerprint: {}", id.fingerprint());
-        println!("listening on {}", listener.local_addr());
-        let relay = match cfg.relay_listen {
-            Some(addr) => {
-                let relay = Relay::bind(addr).await.with_context(|| format!("cannot open the relay on {addr}"))?;
-                println!("relay on {}", relay.local_addr());
-                Some(relay)
-            }
-            None => None,
-        };
-        let tunnels = Tunnels::with_caps(cfg.limits.tunnels_per_ip, cfg.limits.max_tunnels);
-        if cfg.tcp_fallback {
-            let front = TcpFront::bind(cfg.listen, &id, listener.local_addr(), relay.clone(), tunnels.clone())
-                .await
-                .with_context(|| format!("cannot listen on TCP {}", cfg.listen))?;
-            println!("tcp on {}", front.local_addr());
+        let listener = SignalListener::bind(key, &net).await.context("cannot start the server's iroh endpoint")?;
+        println!("server id: {}", listener.id());
+        let addrs: Vec<String> = listener.local_addrs().iter().map(|a| a.to_string()).collect();
+        println!("listening on {}", addrs.join(", "));
+        if net.relays != Relays::Off {
+            listener.ready().await;
         }
         tokio::spawn(prune_daily(store.clone(), cfg.limits.log_retention_days));
         tokio::select! {
-            _ = serve_limited(listener, gh, store.clone(), relay, tunnels, cfg.limits.clone()) => {}
+            _ = serve_limited(listener, gh, store.clone(), cfg.limits.clone()) => {}
             _ = tokio::signal::ctrl_c() => log::info!("stopping"),
         }
         Ok(())

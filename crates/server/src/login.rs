@@ -155,21 +155,23 @@ mod tests {
     use super::*;
     use crate::github::FakeGitHub;
     use crate::store::Store;
-    use featherdesk_net::{Identity, SignalListener, connect_signal};
+    use featherdesk_net::{NetConfig, Node, Relays, SecretKey, SignalLink, SignalListener, Target};
     use featherdesk_proto::Signal;
     use std::sync::{Arc, Mutex};
 
-    async fn pair() -> (featherdesk_net::SignalLink, featherdesk_net::SignalLink) {
-        let id = Identity::generate();
-        let l = SignalListener::bind("127.0.0.1:0".parse().unwrap(), &id).unwrap();
-        let addr = l.local_addr();
-        let (s, a) = tokio::join!(l.accept(), connect_signal(addr, id.fingerprint()));
-        (s.unwrap(), a.unwrap())
+    /// The server end, the app end, and what keeps both endpoints open.
+    async fn pair() -> (SignalLink, SignalLink, (SignalListener, Node)) {
+        let cfg = NetConfig { relays: Relays::Off, lookup: false, bind: Some("127.0.0.1:0".parse().unwrap()), ..NetConfig::default() };
+        let l = SignalListener::bind(SecretKey::generate(), &cfg).await.unwrap();
+        let app = Node::bind(SecretKey::generate(), &cfg, &[]).await.unwrap();
+        let target = Target { id: l.id(), direct: Some(l.local_addrs()[0]) };
+        let (s, a) = tokio::join!(async { l.incoming().await.unwrap().finish().await }, app.signal(&target));
+        (s.unwrap(), a.unwrap(), (l, app))
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn unknown_token_requires_login() {
-        let (server, app) = pair().await;
+        let (server, app, _keep) = pair().await;
         let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
         app.send(&Signal::Resume { token: [9; 32] }).await.unwrap();
         let first = server.recv().await.unwrap().unwrap();
@@ -180,7 +182,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn fake_login_issues_token() {
-        let (server, app) = pair().await;
+        let (server, app, _keep) = pair().await;
         let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
         app.send(&Signal::StartLogin).await.unwrap();
         let first = server.recv().await.unwrap().unwrap();
@@ -193,7 +195,7 @@ mod tests {
         assert_eq!(store.lock().unwrap().user_for_token(&token).unwrap().map(|u| u.id), Some(1));
 
         // The token resumes on a new link.
-        let (server2, app2) = pair().await;
+        let (server2, app2, _keep2) = pair().await;
         app2.send(&Signal::Resume { token }).await.unwrap();
         let first = server2.recv().await.unwrap().unwrap();
         assert!(run(&server2, first, &FakeGitHub, &store, 30).await.unwrap().is_some());

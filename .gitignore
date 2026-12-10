@@ -12,3 +12,4 @@ config.local.toml
 *.pem
 featherdesk-server.toml
 dist/
+*.key

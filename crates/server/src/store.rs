@@ -1,7 +1,6 @@
 //! SQLite: users, login tokens (stored hashed), reports, blocks, and the
 //! metadata log of requests and sessions (never content).
 
-use std::net::IpAddr;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -34,7 +33,8 @@ CREATE TABLE IF NOT EXISTS reports (
     id INTEGER PRIMARY KEY,
     github_id INTEGER NOT NULL,
     reporter_ip TEXT NOT NULL,
-    at INTEGER NOT NULL
+    at INTEGER NOT NULL,
+    reporter_id TEXT
 );
 CREATE TABLE IF NOT EXISTS sessions (
     id INTEGER PRIMARY KEY,
@@ -48,28 +48,10 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE INDEX IF NOT EXISTS sessions_by_user ON sessions (github_id, at);
 ";
 
-/// How an allowed session travelled.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SessionPath {
-    Direct,
-    Relay,
-    TcpRelay,
-}
-
-impl SessionPath {
-    fn as_str(self) -> &'static str {
-        match self {
-            SessionPath::Direct => "direct",
-            SessionPath::Relay => "relay",
-            SessionPath::TcpRelay => "tcp relay",
-        }
-    }
-}
-
 /// How a request that reached a client ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ended {
-    Allowed { secs: u64, path: SessionPath, bytes: u64 },
+    Allowed { secs: u64 },
     Denied,
     Reported,
     WrongCode,
@@ -131,6 +113,11 @@ impl Store {
         // The admin CLI and the server share the file: wait for each other's writes.
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA)?;
+        // Databases of featherdesk 0.1 have no `reporter_id` yet.
+        let has_id = conn.prepare("SELECT 1 FROM pragma_table_info('reports') WHERE name = 'reporter_id'")?.exists([])?;
+        if !has_id {
+            conn.execute_batch("ALTER TABLE reports ADD COLUMN reporter_id TEXT")?;
+        }
         Ok(Store { conn })
     }
 
@@ -170,10 +157,11 @@ impl Store {
             .optional()?)
     }
 
-    pub fn add_report(&self, github_id: u64, reporter_ip: IpAddr) -> anyhow::Result<()> {
+    /// `reporter`: the iroh ID of the client that reported (its IP is not known any more).
+    pub fn add_report(&self, github_id: u64, reporter: &str) -> anyhow::Result<()> {
         self.conn.execute(
-            "INSERT INTO reports (github_id, reporter_ip, at) VALUES (?1, ?2, ?3)",
-            params![github_id as i64, reporter_ip.to_string(), now()],
+            "INSERT INTO reports (github_id, reporter_ip, reporter_id, at) VALUES (?1, '', ?2, ?3)",
+            params![github_id as i64, reporter, now()],
         )?;
         Ok(())
     }
@@ -184,13 +172,14 @@ impl Store {
 
     /// Logs how a request by `github_id` that reached a client ended.
     pub fn log_request(&self, github_id: u64, at: i64, ended: &Ended) -> anyhow::Result<()> {
-        let (path, secs, bytes) = match ended {
-            Ended::Allowed { secs, path, bytes } => (Some(path.as_str()), *secs, *bytes),
-            _ => (None, 0, 0),
+        // `path` and `bytes` are from featherdesk 0.1; the server no longer sees them.
+        let secs = match ended {
+            Ended::Allowed { secs } => *secs,
+            _ => 0,
         };
         self.conn.execute(
-            "INSERT INTO sessions (github_id, at, outcome, path, secs, bytes) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![github_id as i64, at, ended.outcome(), path, secs as i64, bytes as i64],
+            "INSERT INTO sessions (github_id, at, outcome, path, secs, bytes) VALUES (?1, ?2, ?3, NULL, ?4, 0)",
+            params![github_id as i64, at, ended.outcome(), secs as i64],
         )?;
         Ok(())
     }
@@ -204,15 +193,6 @@ impl Store {
         )?)
     }
 
-    /// Seconds of relayed sessions by `github_id` logged at or after `since`.
-    pub fn relay_secs_since(&self, github_id: u64, since: i64) -> anyhow::Result<u64> {
-        let secs: i64 = self.conn.query_row(
-            "SELECT COALESCE(SUM(secs), 0) FROM sessions WHERE github_id = ?1 AND at >= ?2 AND path IN ('relay', 'tcp relay')",
-            params![github_id as i64, since],
-            |r| r.get(0),
-        )?;
-        Ok(secs.max(0) as u64)
-    }
 
     pub fn is_blocked(&self, github_id: u64) -> anyhow::Result<bool> {
         Ok(self
@@ -310,8 +290,8 @@ mod tests {
     fn reports_are_counted() {
         let s = Store::open_in_memory().unwrap();
         s.upsert_user(&user()).unwrap();
-        s.add_report(7, "127.0.0.1".parse().unwrap()).unwrap();
-        s.add_report(7, "127.0.0.1".parse().unwrap()).unwrap();
+        s.add_report(7, "reporter").unwrap();
+        s.add_report(7, "reporter").unwrap();
         assert_eq!(s.report_count(7).unwrap(), 2);
         assert_eq!(s.report_count(8).unwrap(), 0);
     }
@@ -323,25 +303,43 @@ mod tests {
     #[test]
     fn logged_requests_are_counted() {
         let s = Store::open_in_memory().unwrap();
-        let now = 1_000_000;
+        let now = now();
         s.log_request(7, now, &Ended::Denied).unwrap();
-        s.log_request(7, now, &Ended::Allowed { secs: 60, path: SessionPath::Relay, bytes: 10 }).unwrap();
-        s.log_request(7, now, &Ended::Allowed { secs: 30, path: SessionPath::Direct, bytes: 0 }).unwrap();
-        s.log_request(8, now, &Ended::Allowed { secs: 99, path: SessionPath::TcpRelay, bytes: 1 }).unwrap();
-        assert_eq!(s.requests_since(7, now - 10).unwrap(), 3);
-        assert_eq!(s.relay_secs_since(7, now - 10).unwrap(), 60);
-        assert_eq!(s.relay_secs_since(8, now - 10).unwrap(), 99);
+        s.log_request(7, now, &Ended::Allowed { secs: 60 }).unwrap();
+        s.log_request(8, now, &Ended::Allowed { secs: 99 }).unwrap();
+        assert_eq!(s.requests_since(7, now - 10).unwrap(), 2);
+        assert_eq!(s.requests_since(7, now + 10).unwrap(), 0);
     }
 
     #[test]
-    fn usage_counts_only_last_24_hours() {
+    fn report_stores_reporter_id() {
         let s = Store::open_in_memory().unwrap();
-        let now = 1_000_000;
-        let relayed = Ended::Allowed { secs: 60, path: SessionPath::Relay, bytes: 1 };
-        s.log_request(7, now - 86_401, &relayed).unwrap();
-        s.log_request(7, now - 86_399, &relayed).unwrap();
-        assert_eq!(s.requests_since(7, now - 86_400).unwrap(), 1);
-        assert_eq!(s.relay_secs_since(7, now - 86_400).unwrap(), 60);
+        s.add_report(7, "abc123").unwrap();
+        let (id, ip): (String, String) = s.conn.query_row("SELECT reporter_id, reporter_ip FROM reports", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((id.as_str(), ip.as_str()), ("abc123", ""));
+        assert_eq!(s.report_count(7).unwrap(), 1);
+    }
+
+    #[test]
+    fn old_reports_table_gains_reporter_id() {
+        let path = std::env::temp_dir().join(format!("featherdesk-v01-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE reports (id INTEGER PRIMARY KEY, github_id INTEGER NOT NULL, reporter_ip TEXT NOT NULL, at INTEGER NOT NULL);
+                 INSERT INTO reports (github_id, reporter_ip, at) VALUES (7, '10.0.0.1', 1);",
+            )
+            .unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        s.add_report(7, "def456").unwrap();
+        let ids: Vec<Option<String>> =
+            s.conn.prepare("SELECT reporter_id FROM reports ORDER BY id").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        assert_eq!(ids, [None, Some("def456".to_string())]);
+        assert_eq!(s.report_count(7).unwrap(), 2);
+        drop(s);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -383,7 +381,7 @@ mod tests {
         let s = Store::open_in_memory().unwrap();
         s.upsert_user(&user()).unwrap();
         s.upsert_user(&octo()).unwrap();
-        let ip = "127.0.0.1".parse().unwrap();
+        let ip = "reporter";
         s.add_report(7, ip).unwrap();
         s.add_report(583231, ip).unwrap();
         s.add_report(583231, ip).unwrap();
@@ -399,11 +397,11 @@ mod tests {
     fn recent_sessions_newest_first() {
         let s = Store::open_in_memory().unwrap();
         s.log_request(7, 100, &Ended::Denied).unwrap();
-        s.log_request(7, 200, &Ended::Allowed { secs: 5, path: SessionPath::TcpRelay, bytes: 2_000_000 }).unwrap();
+        s.log_request(7, 200, &Ended::Allowed { secs: 5 }).unwrap();
         s.log_request(8, 300, &Ended::WrongCode).unwrap();
         let rows = s.recent_sessions(7, 20).unwrap();
         assert_eq!(rows.len(), 2);
-        assert_eq!((rows[0].at, rows[0].outcome.as_str(), rows[0].path.as_deref(), rows[0].secs, rows[0].bytes), (200, "allowed", Some("tcp relay"), 5, 2_000_000));
+        assert_eq!((rows[0].at, rows[0].outcome.as_str(), rows[0].path.as_deref(), rows[0].secs, rows[0].bytes), (200, "allowed", None, 5, 0));
         assert_eq!((rows[1].outcome.as_str(), rows[1].path.as_deref()), ("denied", None));
         assert_eq!(s.recent_sessions(7, 1).unwrap().len(), 1);
     }
@@ -423,8 +421,8 @@ mod tests {
         let s = Store::open_in_memory().unwrap();
         s.log_request(7, 100, &Ended::Denied).unwrap();
         s.log_request(7, 300, &Ended::Denied).unwrap();
-        s.add_report(7, "127.0.0.1".parse().unwrap()).unwrap();
-        s.add_report(7, "127.0.0.1".parse().unwrap()).unwrap();
+        s.add_report(7, "reporter").unwrap();
+        s.add_report(7, "reporter").unwrap();
         s.conn.execute("UPDATE reports SET at = 100 WHERE id = 1", []).unwrap();
         s.conn.execute("UPDATE reports SET at = 300 WHERE id = 2", []).unwrap();
         assert_eq!(s.prune(200).unwrap(), 2);

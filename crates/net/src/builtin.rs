@@ -1,58 +1,57 @@
-//! The server these apps use when none is given on the command line: set when
-//! building (`FEATHERDESK_SERVER`, `FEATHERDESK_SERVER_FINGERPRINT`), see
+//! The server (and relays) these apps use when none is given on the command
+//! line: set when building (`FEATHERDESK_SERVER`, `FEATHERDESK_RELAYS`), see
 //! `scripts/release.ps1`.
 
-use std::io;
-use std::net::{SocketAddr, ToSocketAddrs};
+use crate::{NetConfig, RelayUrl, Relays, Target};
 
-/// The built-in server's `host:port`, if this build has one.
+/// The built-in server's ID (`<id>` or `<id>@<ip:port>`), if this build has one.
 pub const SERVER: Option<&str> = option_env!("FEATHERDESK_SERVER");
-/// The built-in server's fingerprint (64 hex), if this build has one.
-pub const SERVER_FINGERPRINT: Option<&str> = option_env!("FEATHERDESK_SERVER_FINGERPRINT");
+/// The built-in relays (comma-separated URLs); absent or empty: n0's.
+pub const RELAYS: Option<&str> = option_env!("FEATHERDESK_RELAYS");
 
 /// A line for `--help` naming the built-in server, if there is one.
 pub fn usage_note() -> String {
     match SERVER {
-        Some(s) => format!("
-  --server and --server-fingerprint default to the built-in server {s}"),
+        Some(s) => format!("\n  --server defaults to the built-in server {s}"),
         None => String::new(),
     }
 }
 
-/// The server and its fingerprint: both from the command line, else both
-/// built in (`builtin` is `(SERVER, SERVER_FINGERPRINT)`). Only one of the
-/// two on the command line is an error: it would be checked against the
-/// other server's fingerprint. `Ok(None)`: no server at all.
-#[allow(clippy::type_complexity)]
-pub fn pick_pair(
-    server: Option<String>,
-    fingerprint: Option<String>,
-    builtin: (Option<&str>, Option<&str>),
-) -> Result<Option<(String, String)>, &'static str> {
-    match (server, fingerprint, builtin) {
-        (Some(s), Some(f), _) => Ok(Some((s, f))),
-        (None, None, (Some(s), Some(f))) => Ok(Some((s.to_owned(), f.to_owned()))),
-        (None, None, _) => Ok(None),
-        _ => Err("--server and --server-fingerprint go together: give both or neither"),
-    }
+/// The server to use: the command line's, else the built-in one.
+pub fn pick_server(arg: Option<String>, built_in: Option<&'static str>) -> Option<String> {
+    arg.or_else(|| built_in.map(str::to_owned))
 }
 
-/// `host:port` in form, without looking the name up: the apps look it up
-/// each time they connect, so a network that is not up yet is retried.
-pub fn valid_address(s: &str) -> bool {
-    match s.rsplit_once(':') {
-        Some((host, port)) => !host.is_empty() && !host.contains(char::is_whitespace) && port.parse::<u16>().is_ok(),
-        None => false,
-    }
+/// Whether `s` names a server (its ID, optionally `@<ip:port>`).
+pub fn valid_target(s: &str) -> bool {
+    s.parse::<Target>().is_ok()
 }
 
-/// The first IPv4 address of `host_port` (v1 is IPv4 only, and `localhost`
-/// resolves to `::1` first on Windows).
-pub fn resolve_v4(host_port: &str) -> io::Result<SocketAddr> {
-    host_port
-        .to_socket_addrs()?
-        .find(SocketAddr::is_ipv4)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no IPv4 address for {host_port}")))
+/// The relays a build was made with.
+pub fn relays(built_in: Option<&'static str>) -> Result<Relays, String> {
+    let list = built_in.unwrap_or("").trim();
+    if list.is_empty() {
+        return Ok(Relays::N0);
+    }
+    list.split(',')
+        .map(|u| u.trim().parse::<RelayUrl>().map_err(|_| format!("bad relay URL in FEATHERDESK_RELAYS: {u}")))
+        .collect::<Result<Vec<_>, _>>()
+        .map(Relays::Custom)
+}
+
+/// The network settings of an app: the hidden test flags `--no-relay`
+/// (no relays, no address lookup) and `--relay <url>` (repeatable) win over
+/// the relays the build was made with.
+pub fn net_config(no_relay: bool, relay_args: &[String]) -> Result<NetConfig, String> {
+    if no_relay {
+        return Ok(NetConfig { relays: Relays::Off, lookup: false, ..NetConfig::default() });
+    }
+    let relays = if relay_args.is_empty() {
+        relays(RELAYS)?
+    } else {
+        Relays::Custom(relay_args.iter().map(|u| u.parse::<RelayUrl>().map_err(|_| format!("bad --relay URL: {u}"))).collect::<Result<_, _>>()?)
+    };
+    Ok(NetConfig { relays, ..NetConfig::default() })
 }
 
 #[cfg(test)]
@@ -60,30 +59,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn server_and_fingerprint_go_together() {
-        let some = |s: &str| Some(s.to_string());
-        let b = (Some("b:2"), Some("bf"));
-        assert_eq!(pick_pair(some("a:1"), some("af"), b), Ok(Some(("a:1".into(), "af".into()))));
-        assert_eq!(pick_pair(None, None, b), Ok(Some(("b:2".into(), "bf".into()))));
-        assert_eq!(pick_pair(None, None, (None, None)), Ok(None));
-        // One without the other would pair a server with the wrong fingerprint.
-        assert!(pick_pair(some("a:1"), None, b).is_err());
-        assert!(pick_pair(None, some("af"), b).is_err());
+    fn argument_wins_over_built_in() {
+        assert_eq!(pick_server(Some("a".into()), Some("b")), Some("a".into()));
+        assert_eq!(pick_server(None, Some("b")), Some("b".into()));
+        assert_eq!(pick_server(None, None), None);
     }
 
     #[test]
-    fn address_is_checked_without_lookup() {
-        assert!(valid_address("no-such-host.invalid:47100"));
-        assert!(valid_address("127.0.0.1:443"));
-        assert!(!valid_address("nohost"));
-        assert!(!valid_address("host:99999"));
-        assert!(!valid_address(":443"));
+    fn relays_parse() {
+        assert_eq!(relays(None), Ok(Relays::N0));
+        assert_eq!(relays(Some("")), Ok(Relays::N0));
+        let Ok(Relays::Custom(list)) = relays(Some("https://a.example,https://b.example")) else { panic!("expected Custom") };
+        assert_eq!(list.len(), 2);
+        assert!(relays(Some("nope")).is_err());
     }
 
     #[test]
-    fn resolve_v4_skips_ipv6() {
-        assert_eq!(resolve_v4("localhost:47100").unwrap(), "127.0.0.1:47100".parse().unwrap());
-        assert_eq!(resolve_v4("127.0.0.1:9").unwrap().port(), 9);
-        assert!(resolve_v4("[::1]:9").is_err());
+    fn test_flags_pick_the_relays() {
+        let off = net_config(true, &[]).unwrap();
+        assert_eq!((off.relays, off.lookup), (Relays::Off, false));
+        let custom = net_config(false, &["https://r.example".to_string()]).unwrap();
+        assert!(matches!(custom.relays, Relays::Custom(ref l) if l.len() == 1) && custom.lookup);
+        assert!(net_config(false, &["nope".to_string()]).is_err());
+    }
+
+    #[test]
+    fn valid_target_needs_an_id() {
+        let id = crate::SecretKey::generate().public();
+        assert!(valid_target(&id.to_string()));
+        assert!(valid_target(&format!("{id}@127.0.0.1:9")));
+        assert!(!valid_target("example.com:47100"));
+        assert!(!valid_target(""));
     }
 }

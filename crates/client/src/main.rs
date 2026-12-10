@@ -1,11 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! featherdesk-client: shares this screen with one controller.
 //!
-//! `featherdesk-client --server <host:port> --server-fingerprint <hex>`
-//! registers with the server and shows a session code. A controller who
-//! knows the code asks to connect; the user clicks Allow, Deny or Report.
-//! The window thread shows the code, the request and the banner; the server
-//! link and the session run on their own thread.
+//! `featherdesk-client --server <server id>` registers with the server
+//! (reached through iroh by its ID) and shows a session code. A controller
+//! who knows the code asks to connect; the user clicks Allow, Deny or
+//! Report. Only on Allow does the client open a session endpoint, under a
+//! key made for this code, and tell the controller where it is. The window
+//! thread shows the code, the request and the banner; the server link and
+//! the session run on their own thread.
 
 mod dpi;
 mod elevate;
@@ -13,20 +15,18 @@ mod input;
 mod notice;
 mod pipeline;
 mod rate;
-mod reach;
 mod reconnect;
 mod request;
 mod signal;
 mod text;
 mod ui;
 
-use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use featherdesk_net::{Fingerprint, Peer, Session, SignalLink, builtin};
+use featherdesk_net::{ALPN, NetConfig, Node, SecretKey, Session, SignalLink, Target, builtin, encode_addr};
 use featherdesk_platform::windows::{D3DDevice, DxgiCapturer, Injector, MfEncoder, list_monitors, set_dpi_aware};
 use featherdesk_platform::{Capturer, Rect};
 use featherdesk_proto::{Message, MonitorInfo, Signal};
@@ -98,11 +98,8 @@ fn needs_box(e: &anyhow::Error) -> bool {
 }
 
 struct Args {
-    /// `host:port`, looked up on each connect.
-    server: String,
-    fingerprint: Fingerprint,
-    /// Carry everything over TCP, as when UDP is blocked (tests).
-    force_tcp: bool,
+    server: Target,
+    net: NetConfig,
 }
 
 fn main() {
@@ -118,17 +115,18 @@ fn main() {
     }
 }
 
-const USAGE: &str = "usage: featherdesk-client --server <host:port> --server-fingerprint <64 hex> [--force-tcp]\n  --force-tcp    carry everything over TCP, as when UDP is blocked (for tests)";
+const USAGE: &str = "usage: featherdesk-client --server <server id>";
 
 fn parse_args() -> Result<Args> {
-    let (mut server, mut fingerprint) = (None, None);
-    let mut force_tcp = false;
+    let mut server = None;
+    let (mut no_relay, mut relays) = (false, Vec::new());
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
-            "--server" => server = Some(args.next().context("--server needs <host:port>")?),
-            "--server-fingerprint" => fingerprint = Some(args.next().context("--server-fingerprint needs <64 hex>")?),
-            "--force-tcp" => force_tcp = true,
+            "--server" => server = Some(args.next().context("--server needs <server id>")?),
+            // Hidden, for tests: no relays and no address lookup, or these relays.
+            "--no-relay" => no_relay = true,
+            "--relay" => relays.push(args.next().context("--relay needs <url>")?),
             "-h" | "--help" => {
                 println!("{USAGE}{}", builtin::usage_note());
                 std::process::exit(0);
@@ -136,12 +134,10 @@ fn parse_args() -> Result<Args> {
             other => bail!("unknown argument: {other}\n{USAGE}"),
         }
     }
-    let (server, fingerprint) = builtin::pick_pair(server, fingerprint, (builtin::SERVER, builtin::SERVER_FINGERPRINT))
-        .map_err(anyhow::Error::msg)?
-        .with_context(|| text::tr(text::lang(), text::T::NoServer))?;
-    anyhow::ensure!(builtin::valid_address(&server), "bad server address: {server} (expected host:port)");
-    let fingerprint = fingerprint.parse().context("bad --server-fingerprint")?;
-    Ok(Args { server, fingerprint, force_tcp })
+    let server = builtin::pick_server(server, builtin::SERVER).with_context(|| text::tr(text::lang(), text::T::NoServer))?;
+    let server: Target = server.parse().map_err(|_| anyhow::anyhow!("bad server ID: {server} (expected the ID the server prints)"))?;
+    let net = builtin::net_config(no_relay, &relays).map_err(anyhow::Error::msg)?;
+    Ok(Args { server, net })
 }
 
 fn run() -> Result<()> {
@@ -233,31 +229,32 @@ async fn quit_requested(cmds: &mut mpsc::UnboundedReceiver<UiCommand>) {
 /// stops, restarts as administrator, or a session fails.
 async fn serve(args: Args, mut cmds: mpsc::UnboundedReceiver<UiCommand>, ui: UiHandle) -> Result<()> {
     let mut st = ClientState::new();
+    // One endpoint for the server link, for the whole run. Its key is
+    // random and tells nobody anything; sessions get their own (`session`).
+    let link_node = Node::bind(SecretKey::generate(), &args.net, &[]).await.context("cannot start networking")?;
     let mut attempt = 0;
     loop {
-        // One socket for the link and the sessions: the address the server
-        // sees is then the one the controller can reach the session at.
-        // Without UDP, a TCP tunnel to the server instead.
         let reached = tokio::select! {
-            r = reach(&args) => r,
+            r = link_node.signal(&args.server) => r,
             _ = quit_requested(&mut cmds) => return Ok(()),
             _ = tokio::signal::ctrl_c() => return Ok(()),
         };
         match reached {
-            Ok((peer, link)) => {
+            Ok(link) => {
                 attempt = 0;
-                let flow = run_link(&peer, &link, args.fingerprint, &mut st, &mut cmds, ui).await;
+                let flow = run_link(&link, &args.net, &mut st, &mut cmds, ui).await;
                 // The server forgets this client's code and request with the link.
                 ui.update(Update::CloseRequest);
                 match flow? {
                     Flow::Quit => {
                         link.shutdown("client closing").await;
+                        link_node.close().await;
                         return Ok(());
                     }
                     Flow::Lost => log::warn!("lost the server link"),
                 }
             }
-            Err(e) => log::warn!("cannot reach the server: {e:#}"),
+            Err(e) => log::warn!("cannot reach the server: {e}"),
         }
         ui.update(Update::Status(text::tr(text::lang(), text::T::Retrying).into()));
         let wait = reconnect::delay(attempt);
@@ -268,13 +265,6 @@ async fn serve(args: Args, mut cmds: mpsc::UnboundedReceiver<UiCommand>, ui: UiH
             _ = tokio::signal::ctrl_c() => return Ok(()),
         }
     }
-}
-
-/// Looks the server up (again on every attempt, so a network that comes up
-/// late or a changed address is picked up) and links to it.
-async fn reach(args: &Args) -> Result<(Peer, SignalLink)> {
-    let addr = builtin::resolve_v4(&args.server).with_context(|| format!("cannot look up {}", args.server))?;
-    Ok(Peer::reach(addr, args.fingerprint, args.force_tcp).await?)
 }
 
 /// How a server link ended without an error.
@@ -298,9 +288,8 @@ async fn send(link: &SignalLink, m: Signal) -> bool {
 
 /// One server link: register, show the code, answer requests, run sessions.
 async fn run_link(
-    peer: &Peer,
     link: &SignalLink,
-    server_fp: Fingerprint,
+    net: &NetConfig,
     st: &mut ClientState,
     cmds: &mut mpsc::UnboundedReceiver<UiCommand>,
     ui: UiHandle,
@@ -342,7 +331,7 @@ async fn run_link(
                     Some(UiCommand::Stop | UiCommand::Restarting) | None => return Ok(Flow::Quit),
                     Some(UiCommand::Answer { allow: false }) => match st.take_approved() {
                         Some(a) => {
-                            send(link, Signal::Answer { req: a.req, allow: false, addrs: vec![] }).await
+                            send(link, Signal::Answer { req: a.req, allow: false, addr: vec![] }).await
                                 && send(link, Signal::Register).await
                         }
                         None => true,
@@ -352,7 +341,7 @@ async fn run_link(
                         None => true,
                     },
                     Some(UiCommand::Answer { allow: true }) => match st.take_approved() {
-                        Some(a) => match session(peer, link, server_fp, st, a, cmds, ui).await? {
+                        Some(a) => match session(link, net, st, a, cmds, ui, ACCEPT_TIMEOUT).await? {
                             End::Stopped | End::Restarting => return Ok(Flow::Quit),
                             End::Done | End::Reported | End::NoShow => send(link, Signal::Register).await,
                         },
@@ -381,52 +370,70 @@ enum End {
     NoShow,
 }
 
-/// After Allow: accepts sessions on the link's socket, tells the server
-/// where, waits for the controller and shares the screen. The server hears
-/// how it ended. On a TCP link the session comes through the TCP relay.
-#[allow(clippy::too_many_arguments)]
+/// Session endpoints open now; the test of `session` checks each is closed.
+static SESSION_NODES: AtomicUsize = AtomicUsize::new(0);
+
+/// The endpoint a session is accepted on: bound from the code's session key
+/// only after Allow, closed when the session ends or the controller never
+/// comes. Without address lookup: only the controller learns where it is.
+struct SessionNode(Node);
+
+impl SessionNode {
+    async fn bind(key: SecretKey, net: &NetConfig) -> Result<SessionNode> {
+        let cfg = NetConfig { lookup: false, ..net.clone() };
+        let node = Node::bind(key, &cfg, &[ALPN]).await?;
+        SESSION_NODES.fetch_add(1, Ordering::SeqCst);
+        Ok(SessionNode(node))
+    }
+
+    async fn close(self) {
+        self.0.close().await;
+    }
+}
+
+impl Drop for SessionNode {
+    fn drop(&mut self) {
+        SESSION_NODES.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// After Allow: opens the session endpoint, tells the controller (through
+/// the server) where it is, waits up to `accept_wait` for the controller
+/// and shares the screen. The server hears how it ended.
 async fn session(
-    peer: &Peer,
     link: &SignalLink,
-    server_fp: Fingerprint,
+    net: &NetConfig,
     st: &ClientState,
     a: Approved,
     cmds: &mut mpsc::UnboundedReceiver<UiCommand>,
     ui: UiHandle,
+    accept_wait: Duration,
 ) -> Result<End> {
-    let tunnel = link.is_tunnel();
-    let addrs = if tunnel {
-        vec![]
-    } else {
-        peer.accept_sessions(st.identity())?;
-        reach::candidates(link.local_ip(), peer.local_addr().port())
+    let node = match SessionNode::bind(st.session_key().clone(), net).await {
+        Ok(n) => n,
+        Err(e) => {
+            log::warn!("cannot open the session endpoint: {e:#}");
+            let _ = send(link, Signal::Answer { req: a.req, allow: false, addr: vec![] }).await;
+            return Ok(End::NoShow);
+        }
     };
-    if !send(link, Signal::Answer { req: a.req, allow: true, addrs }).await {
+    let addr = encode_addr(&node.0.addr().await);
+    if !send(link, Signal::Answer { req: a.req, allow: true, addr }).await {
+        node.close().await;
         return Ok(End::NoShow);
     }
     ui.update(Update::Status(text::waiting_for(text::lang(), &a.controller.login)));
 
-    let deadline = tokio::time::Instant::now() + ACCEPT_TIMEOUT;
-    let accepted = if tunnel {
-        match relay_end(link, server_fp, &a, cmds, deadline).await {
-            Ok(relay_peer) => {
-                relay_peer.accept_sessions(st.identity())?;
-                let r = accept(&relay_peer, link, &a, cmds, deadline).await;
-                relay_peer.stop_sessions();
-                r
-            }
-            Err(end) => Err(end),
+    let deadline = tokio::time::Instant::now() + accept_wait;
+    let end = match accept(&node.0, link, &a, cmds, deadline).await {
+        Ok(session) => {
+            log::info!("session path: {:?}", session.path());
+            share(&session, &a, cmds, ui).await
         }
-    } else {
-        let r = accept(peer, link, &a, cmds, deadline).await;
-        // One session at a time: refuse anyone else from now on.
-        peer.stop_sessions();
-        r
-    };
-    let end = match accepted {
-        Ok(session) => share(&session, &a, cmds, ui).await,
         Err(end) => Ok(end),
     };
+    // One session per code: nobody else gets in on this endpoint.
+    node.close().await;
     let over = match &end {
         Ok(End::Reported) => Signal::Report { req: a.req },
         _ => Signal::SessionOver { req: a.req },
@@ -435,28 +442,20 @@ async fn session(
     end
 }
 
-/// Waits for the controller that knows the session key. Meanwhile, once the
-/// server sends the controller's candidates, punches towards them and binds
-/// to the relay.
+/// Waits for the confirmed controller, with the session key from the PAKE.
 async fn accept(
-    peer: &Peer,
+    node: &Node,
     link: &SignalLink,
     a: &Approved,
     cmds: &mut mpsc::UnboundedReceiver<UiCommand>,
     deadline: tokio::time::Instant,
 ) -> Result<Session, End> {
-    let wait = tokio::time::timeout_at(deadline, peer.accept_authorized(&a.keys.auth));
+    let wait = tokio::time::timeout_at(deadline, node.accept_authorized(a.controller_id, &a.keys.auth));
     tokio::pin!(wait);
-    // Stops punching and binding however the wait ends.
-    let mut reaching = reach::Reaching::default();
     let mut link_open = true;
     loop {
         tokio::select! {
             msg = link.recv(), if link_open => match msg {
-                Ok(Some(Signal::Punch { req, addrs, relay })) if req == a.req => {
-                    let relay = relay.map(|t| (SocketAddr::new(link.remote_addr().ip(), t.port), t.token));
-                    reaching.start(peer.clone(), addrs, relay);
-                }
                 Ok(Some(other)) => log::debug!("server: ignoring {other:?} while waiting"),
                 // Without the server the controller may still connect: keep waiting.
                 Ok(None) | Err(_) => link_open = false,
@@ -469,56 +468,13 @@ async fn accept(
                         Err(End::NoShow)
                     }
                     Err(_) => {
-                        log::warn!("controller did not connect within {} s", ACCEPT_TIMEOUT.as_secs());
+                        log::warn!("controller did not connect in time");
                         Err(End::NoShow)
                     }
                 };
             }
             cmd = cmds.recv() => match cmd {
                 // Nobody is connected to tell.
-                Some(UiCommand::Restarting) => return Err(End::Restarting),
-                Some(UiCommand::Stop) | None => return Err(End::Stopped),
-                Some(UiCommand::Report) => return Err(End::Reported),
-                Some(UiCommand::Answer { .. }) => {}
-            },
-            _ = tokio::signal::ctrl_c() => return Err(End::Stopped),
-        }
-    }
-}
-
-/// A TCP-only client's way in: waits for the server's `Punch` with a relay
-/// ticket and opens its relay end through a TCP tunnel.
-async fn relay_end(
-    link: &SignalLink,
-    server_fp: Fingerprint,
-    a: &Approved,
-    cmds: &mut mpsc::UnboundedReceiver<UiCommand>,
-    deadline: tokio::time::Instant,
-) -> Result<Peer, End> {
-    loop {
-        tokio::select! {
-            msg = link.recv() => match msg {
-                Ok(Some(Signal::Punch { req, relay: Some(ticket), .. })) if req == a.req => {
-                    return reach::relay_tunnel(link, server_fp, ticket).await.map_err(|e| {
-                        log::warn!("cannot open the TCP relay: {e}");
-                        End::NoShow
-                    });
-                }
-                Ok(Some(Signal::Punch { req, relay: None, .. })) if req == a.req => {
-                    log::warn!("no relay for a TCP-only client");
-                    return Err(End::NoShow);
-                }
-                Ok(Some(other)) => log::debug!("server: ignoring {other:?} while waiting"),
-                Ok(None) | Err(_) => {
-                    log::warn!("lost the server before the relay ticket");
-                    return Err(End::NoShow);
-                }
-            },
-            _ = tokio::time::sleep_until(deadline) => {
-                log::warn!("controller did not connect within {} s", ACCEPT_TIMEOUT.as_secs());
-                return Err(End::NoShow);
-            }
-            cmd = cmds.recv() => match cmd {
                 Some(UiCommand::Restarting) => return Err(End::Restarting),
                 Some(UiCommand::Stop) | None => return Err(End::Stopped),
                 Some(UiCommand::Report) => return Err(End::Reported),
@@ -850,25 +806,36 @@ mod fix_tests {
 #[cfg(test)]
 mod stream_tests {
     use super::*;
-    use featherdesk_net::{Identity, Listener, connect};
+    use featherdesk_net::{NetConfig, Relays, Secret};
     use featherdesk_proto::VideoFrame;
+
+    /// A session over loopback: the client's end, the controller's end, and
+    /// the two endpoints (keep them while the session runs).
+    async fn pair() -> (Session, Session, (Node, Node)) {
+        let cfg = NetConfig { relays: Relays::Off, lookup: false, bind: Some("127.0.0.1:0".parse().unwrap()), ..NetConfig::default() };
+        let client = Node::bind(SecretKey::generate(), &cfg, &[ALPN]).await.unwrap();
+        let controller = Node::bind(SecretKey::generate(), &cfg, &[]).await.unwrap();
+        let secret = Secret::generate();
+        let addr = client.addr().await;
+        let (c, s) = tokio::join!(client.accept_authorized(controller.id(), &secret), async {
+            let s = controller.connect(addr).await.unwrap();
+            s.authenticate(&secret).await.unwrap();
+            s
+        });
+        (c.unwrap(), s, (client, controller))
+    }
 
     /// The controller closes while frames are in flight (it does not read
     /// them): the session is over, but nothing failed on this side.
     #[tokio::test(flavor = "current_thread")]
     async fn controller_leaving_mid_stream_is_a_clean_end() {
-        let id = Identity::generate();
-        let listener = Listener::bind("127.0.0.1:0".parse().unwrap(), &id).unwrap();
-        let addr = listener.local_addr();
-        let fp = id.fingerprint();
+        let (session, s, _nodes) = pair().await;
         let controller = tokio::spawn(async move {
-            let s = connect(addr, fp).await.unwrap();
             tokio::time::sleep(Duration::from_millis(300)).await;
             let _ = s.send(&Message::Bye { reason: "controller closed".into() }).await;
             tokio::time::sleep(Duration::from_millis(200)).await;
             s.close("bye");
         });
-        let session = listener.accept().await.unwrap();
 
         let (tx, mut rx) = mpsc::channel::<PipelineOut>(2);
         let feeder = tokio::spawn(async move {
@@ -904,11 +871,8 @@ mod stream_tests {
     /// keyframe request, then Bye once the keyframe request arrived. Returns
     /// the first control message the controller got, and the wants.
     async fn run_with(script: Vec<Message>) -> (Message, Wants) {
-        let id = Identity::generate();
-        let listener = Listener::bind("127.0.0.1:0".parse().unwrap(), &id).unwrap();
-        let (addr, fp) = (listener.local_addr(), id.fingerprint());
+        let (session, s, _nodes) = pair().await;
         let controller = tokio::spawn(async move {
-            let s = connect(addr, fp).await.unwrap();
             let first = s.recv().await.unwrap().expect("a message");
             for m in script {
                 s.send(&m).await.unwrap();
@@ -920,7 +884,6 @@ mod stream_tests {
             s.close("bye");
             first
         });
-        let session = listener.accept().await.unwrap();
         let (_tx, mut rx) = mpsc::channel::<PipelineOut>(2);
         let (_list_tx, mut monitors) = tokio::sync::watch::channel(two_monitors());
         let wants = Wants::default();
@@ -958,3 +921,72 @@ mod stream_tests {
         assert!(wants.key.load(Ordering::SeqCst), "the session went on");
     }
 }
+
+#[cfg(test)]
+mod session_node_tests {
+    use super::*;
+    use featherdesk_net::{ControllerPake, EndpointAddr, EndpointId, Relays, SignalListener, decode_addr};
+    use featherdesk_proto::Profile;
+    use windows::Win32::Foundation::HWND;
+
+    fn offline() -> NetConfig {
+        NetConfig { relays: Relays::Off, lookup: false, bind: Some("127.0.0.1:0".parse().unwrap()), ..NetConfig::default() }
+    }
+
+    /// A fresh code and a request from `ctl_id` that the PAKE confirmed.
+    fn approve(st: &mut ClientState, ctl_id: EndpointId) -> Approved {
+        let acts = signal::on_signal(st, Signal::Registered { id: 123_456_789 });
+        let [Action::ShowCode(code)] = acts.as_slice() else { panic!("expected ShowCode") };
+        let (pake, msg_a) = ControllerPake::start(code);
+        let profile = Profile { github_id: 1, login: "helper".into(), name: None, account_age_days: 400, avatar_png: vec![] };
+        let acts = signal::on_signal(st, Signal::Request { req: 7, pake: msg_a, controller: profile, controller_id: *ctl_id.as_bytes() });
+        let [Action::Send(Signal::PakeReply { pake: b, confirm, .. })] = acts.as_slice() else { panic!("expected PakeReply") };
+        let (_, c) = pake.finish(b, confirm, &ctl_id).unwrap();
+        signal::on_signal(st, Signal::PakeConfirm { req: 7, confirm: c });
+        st.take_approved().expect("approved")
+    }
+
+    /// Nothing answers for `addr` (here: nowhere to go at all).
+    async fn refused(controller: &Node, addr: EndpointAddr) {
+        let r = tokio::time::timeout(Duration::from_secs(5), controller.connect(addr)).await;
+        assert!(matches!(r, Ok(Err(_))), "the session ID answers (or hangs): {:?}", r.map(|x| x.map(|_| ())));
+    }
+
+    /// Review Focus 4: whatever happens to a code, its session endpoint is gone after.
+    #[tokio::test(flavor = "current_thread")]
+    async fn session_node_is_dropped_after_deny_and_timeout() {
+        let cfg = offline();
+        // A stand-in server that only records what the client sends.
+        let l = SignalListener::bind(SecretKey::generate(), &cfg).await.unwrap();
+        let target = Target { id: l.id(), direct: Some(l.local_addrs()[0]) };
+        let link_node = Node::bind(SecretKey::generate(), &cfg, &[]).await.unwrap();
+        let (server_link, link) =
+            tokio::join!(async { l.incoming().await.unwrap().finish().await.unwrap() }, async { link_node.signal(&target).await.unwrap() });
+        let controller = Node::bind(SecretKey::generate(), &cfg, &[]).await.unwrap();
+        let (_cmd_tx, mut cmds) = mpsc::unbounded_channel();
+        let ui = UiHandle(SendHwnd(HWND::default()));
+
+        // Denied: main.rs sends an empty Answer and binds nothing.
+        let mut st = ClientState::new();
+        drop(approve(&mut st, controller.id()));
+        assert_eq!(SESSION_NODES.load(Ordering::SeqCst), 0);
+        refused(&controller, EndpointAddr::new(st.session_key().public())).await;
+
+        // Allowed, but the controller never comes.
+        let mut st = ClientState::new();
+        let a = approve(&mut st, controller.id());
+        let end = session(&link, &cfg, &st, a, &mut cmds, ui, Duration::from_millis(500)).await.unwrap();
+        assert!(matches!(end, End::NoShow));
+        let Some(Signal::Answer { allow: true, addr, .. }) = server_link.recv().await.unwrap() else { panic!("expected the Allow answer") };
+        let addr = decode_addr(&addr).unwrap();
+        assert_eq!(addr.id, st.session_key().public());
+        assert!(addr.ip_addrs().next().is_some(), "the answer tells the controller where to go: {addr:?}");
+        assert_eq!(SESSION_NODES.load(Ordering::SeqCst), 0, "the session endpoint is still open");
+        // Its socket is closed: the port is free again. (A connection attempt
+        // would only fail after QUIC's 10 s idle timeout.)
+        for a in addr.ip_addrs() {
+            std::net::UdpSocket::bind(a).unwrap_or_else(|e| panic!("{a} is still bound: {e}"));
+        }
+    }
+}
+

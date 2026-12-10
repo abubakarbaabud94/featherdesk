@@ -1,11 +1,9 @@
 //! Messages between the apps and the featherdesk server, on the signal link.
 //! The server forwards PAKE messages but never learns the code's secret part.
 
-use std::net::SocketAddr;
-
 use serde::{Deserialize, Serialize};
 
-pub const SIGNAL_VERSION: u16 = 3;
+pub const SIGNAL_VERSION: u16 = 4;
 
 /// Who is asking to connect, as the server verified it with GitHub.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -16,14 +14,6 @@ pub struct Profile {
     pub account_age_days: u32,
     /// Small PNG (about 64×64); empty when unavailable.
     pub avatar_png: Vec<u8>,
-}
-
-/// Lets one side of a session use the server's UDP relay: the relay listens on
-/// the server's IP (the one the app already uses) at `port`.
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RelayTicket {
-    pub port: u16,
-    pub token: [u8; 16],
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,27 +33,26 @@ pub enum Signal {
     // Client → server.
     /// Asks for a new ID (first, and again after every session or failed attempt).
     Register,
-    PakeReply { req: u64, pake: Vec<u8>, confirm: [u8; 32], fingerprint: [u8; 32] },
+    /// `commit`: binds the client's session ID without revealing it (see `PakeKeys::check_client`).
+    PakeReply { req: u64, pake: Vec<u8>, confirm: [u8; 32], commit: [u8; 32] },
     /// The controller's confirmation was wrong: drop this request.
     Abandon { req: u64 },
-    Answer { req: u64, allow: bool, addrs: Vec<SocketAddr> },
+    /// `addr`: on Allow, the client's session address (`encode_addr`); empty on Deny.
+    Answer { req: u64, allow: bool, addr: Vec<u8> },
     Report { req: u64 },
     SessionOver { req: u64 },
 
     // Server → client.
     Registered { id: u32 },
-    Request { req: u64, pake: Vec<u8>, controller: Profile },
+    /// `controller_id`: the iroh ID the controller dials from, as the server saw it.
+    Request { req: u64, pake: Vec<u8>, controller: Profile, controller_id: [u8; 32] },
     PakeConfirm { req: u64, confirm: [u8; 32] },
     Cancelled { req: u64 },
-    /// After Allow: the controller's candidates to punch towards, and this
-    /// client's relay ticket.
-    Punch { req: u64, addrs: Vec<SocketAddr>, relay: Option<RelayTicket> },
 
     // Controller → server.
     Resume { token: [u8; 32] },
     StartLogin,
-    /// `addrs`: the controller's local candidates.
-    Connect { id: u32, pake: Vec<u8>, addrs: Vec<SocketAddr> },
+    Connect { id: u32, pake: Vec<u8> },
     ControllerConfirm { confirm: [u8; 32] },
     Cancel,
 
@@ -76,8 +65,9 @@ pub enum Signal {
     Busy,
     /// The server will not pass this request on (a limit, or a blocked account).
     Refused { reason: String },
-    ClientPake { pake: Vec<u8>, confirm: [u8; 32], fingerprint: [u8; 32] },
-    Allowed { addrs: Vec<SocketAddr>, relay: Option<RelayTicket> },
+    ClientPake { pake: Vec<u8>, confirm: [u8; 32], commit: [u8; 32] },
+    /// The client's session address (`encode_addr`), sent only after Allow.
+    Allowed { addr: Vec<u8> },
     Denied,
     Gone { reason: GoneReason },
 }

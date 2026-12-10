@@ -92,8 +92,8 @@ fn input_messages_roundtrip() {
 }
 
 #[test]
-fn protocol_version_is_4() {
-    assert_eq!(PROTOCOL_VERSION, 4);
+fn protocol_version_is_5() {
+    assert_eq!(PROTOCOL_VERSION, 5);
 }
 
 fn profile() -> Profile {
@@ -101,23 +101,24 @@ fn profile() -> Profile {
 }
 
 fn all_signals() -> Vec<Signal> {
-    let addrs: Vec<std::net::SocketAddr> = vec!["192.168.1.5:5000".parse().unwrap(), "[fe80::1]:5000".parse().unwrap()];
+    let addr = vec![0xab; 70];
     vec![
         Signal::Hello { version: SIGNAL_VERSION },
         Signal::Error { reason: "nope".into() },
         Signal::Register,
-        Signal::PakeReply { req: 7, pake: vec![9; 33], confirm: [1; 32], fingerprint: [2; 32] },
+        Signal::PakeReply { req: 7, pake: vec![9; 33], confirm: [1; 32], commit: [2; 32] },
         Signal::Abandon { req: 7 },
-        Signal::Answer { req: 7, allow: true, addrs: addrs.clone() },
+        Signal::Answer { req: 7, allow: true, addr: addr.clone() },
+        Signal::Answer { req: 7, allow: false, addr: vec![] },
         Signal::Report { req: 7 },
         Signal::SessionOver { req: 7 },
         Signal::Registered { id: 123_456_789 },
-        Signal::Request { req: 7, pake: vec![8; 33], controller: profile() },
+        Signal::Request { req: 7, pake: vec![8; 33], controller: profile(), controller_id: [11; 32] },
         Signal::PakeConfirm { req: 7, confirm: [3; 32] },
         Signal::Cancelled { req: 7 },
         Signal::Resume { token: [4; 32] },
         Signal::StartLogin,
-        Signal::Connect { id: 123_456_789, pake: vec![7; 33], addrs: addrs.clone() },
+        Signal::Connect { id: 123_456_789, pake: vec![7; 33] },
         Signal::ControllerConfirm { confirm: [5; 32] },
         Signal::Cancel,
         Signal::LoginCode { user_code: "ABCD-1234".into(), verification_uri: "https://github.com/login/device".into(), expires_in_s: 900 },
@@ -127,10 +128,8 @@ fn all_signals() -> Vec<Signal> {
         Signal::NoSuchCode,
         Signal::Busy,
         Signal::Refused { reason: "limit".into() },
-        Signal::ClientPake { pake: vec![6; 33], confirm: [7; 32], fingerprint: [8; 32] },
-        Signal::Allowed { addrs: addrs.clone(), relay: Some(RelayTicket { port: 47101, token: [9; 16] }) },
-        Signal::Allowed { addrs: addrs.clone(), relay: None },
-        Signal::Punch { req: 7, addrs, relay: Some(RelayTicket { port: 47101, token: [10; 16] }) },
+        Signal::ClientPake { pake: vec![6; 33], confirm: [7; 32], commit: [8; 32] },
+        Signal::Allowed { addr },
         Signal::Denied,
         Signal::Gone { reason: GoneReason::Closed },
         Signal::Gone { reason: GoneReason::WrongCode },
@@ -138,8 +137,8 @@ fn all_signals() -> Vec<Signal> {
 }
 
 #[test]
-fn signal_version_is_3() {
-    assert_eq!(SIGNAL_VERSION, 3);
+fn signal_version_is_4() {
+    assert_eq!(SIGNAL_VERSION, 4);
 }
 
 #[test]

@@ -20,8 +20,6 @@ public class Fd {
 }
 "@
 
-$FdPort = 47100
-$FdRelayPort = 47101
 $FdRequestClass = "featherdesk.request"
 $FdAllow = 201; $FdDeny = 202; $FdReport = 203
 
@@ -32,34 +30,40 @@ function Invoke-FdBuild([string]$Repo) {
   if ($LASTEXITCODE -ne 0) { throw "cargo build (fake-github server) failed" }
 }
 
-# Starts the fake-GitHub server; returns @{ Process; Fingerprint }.
-function Start-FdServer([string]$Repo, [string]$Log) {
+# Starts the fake-GitHub server, offline (no relays, no address lookup, on
+# loopback); returns @{ Process; Target }, Target being "<id>@127.0.0.1:<port>"
+# for the apps' --server. $Extra lines go into the config (e.g. relays = [...]).
+function Start-FdServer([string]$Repo, [string]$Log, [string]$Extra = 'relays = []') {
   $toml = "$Log\server.toml"
   $dir = $Log -replace '\\', '/'
   @"
-listen = "127.0.0.1:$FdPort"
-identity_file = "$dir/server.pem"
+secret_key_file = "$dir/server.key"
 database = "$dir/server.db"
 github_client_id = "unused-with-fake-github"
-relay_listen = "127.0.0.1:$FdRelayPort"
-tcp_fallback = true
+bind = "127.0.0.1:0"
+address_lookup = false
+$Extra
 "@ | Set-Content -Path $toml -Encoding ascii
   Remove-Item "$Log\server.db" -ErrorAction SilentlyContinue
   $p = Start-Process "$Repo\target\fake-github\release\featherdesk-server.exe" -ArgumentList "--config", $toml `
     -RedirectStandardOutput "$Log\server.out" -RedirectStandardError "$Log\server.err" -PassThru -WindowStyle Hidden
   for ($i = 0; $i -lt 100; $i++) {
     Start-Sleep -Milliseconds 100
-    $m = Select-String -Path "$Log\server.out" -Pattern "fingerprint: (\w+)" -ErrorAction SilentlyContinue
-    if ($m) { return @{ Process = $p; Fingerprint = $m.Matches[0].Groups[1].Value } }
+    $id = Select-String -Path "$Log\server.out" -Pattern "server id: (\S+)" -ErrorAction SilentlyContinue
+    $addr = Select-String -Path "$Log\server.out" -Pattern "listening on .*?(127\.0\.0\.1:\d+)" -ErrorAction SilentlyContinue
+    if ($id -and $addr) {
+      $target = "$($id.Matches[0].Groups[1].Value)@$($addr.Matches[0].Groups[1].Value)"
+      return @{ Process = $p; Target = $target }
+    }
   }
-  throw "the server printed no fingerprint (see $Log\server.err)"
+  throw "the server printed no ID and address (see $Log\server.err)"
 }
 
-# Starts a client (with any $Extra arguments, e.g. "--force-tcp"); its log
-# (with the code lines) goes to $Log\$Name.err.
-function Start-FdClient([string]$Repo, [string]$Log, [string]$Fp, [string]$Name = "client", [string[]]$Extra = @()) {
+# Starts a client offline (or, with $Extra such as "--relay <url>", through
+# that relay); its log (with the code lines) goes to $Log\$Name.err.
+function Start-FdClient([string]$Repo, [string]$Log, [string]$Target, [string]$Name = "client", [string[]]$Extra = @("--no-relay")) {
   $env:RUST_LOG = "featherdesk_client=debug,info"
-  $argv = @("--server", "127.0.0.1:$FdPort", "--server-fingerprint", $Fp) + $Extra
+  $argv = @("--server", $Target) + $Extra
   Start-Process "$Repo\target\release\featherdesk-client.exe" -ArgumentList $argv `
     -RedirectStandardOutput "$Log\$Name.out" -RedirectStandardError "$Log\$Name.err" -PassThru -NoNewWindow
 }
@@ -81,14 +85,14 @@ function Wait-FdCode([string]$LogFile, [int]$Seen = 0, [int]$TimeoutS = 10) {
   $null
 }
 
-# Starts the controller with --code (and any $Extra arguments, e.g. "--force-relay");
-# its log goes to $Log\$Name.err.
-function Start-FdController([string]$Repo, [string]$Log, [string]$Fp, [string]$Code, [string]$Name = "controller", [string[]]$Extra = @()) {
+# Starts the controller with --code, offline unless $Extra says otherwise
+# (e.g. "--relay <url>", "--force-relay"); its log goes to $Log\$Name.err.
+function Start-FdController([string]$Repo, [string]$Log, [string]$Target, [string]$Code, [string]$Name = "controller", [string[]]$Extra = @("--no-relay")) {
   $saved = $env:APPDATA
   $env:APPDATA = "$Log\appdata"
   New-Item -ItemType Directory -Force $env:APPDATA | Out-Null
   try {
-    $argv = @("--server", "127.0.0.1:$FdPort", "--server-fingerprint", $Fp, "--code", $Code) + $Extra
+    $argv = @("--server", $Target, "--code", $Code) + $Extra
     Start-Process "$Repo\target\release\featherdesk.exe" -ArgumentList $argv `
       -RedirectStandardOutput "$Log\$Name.out" -RedirectStandardError "$Log\$Name.err" -PassThru -NoNewWindow
   } finally { $env:APPDATA = $saved }

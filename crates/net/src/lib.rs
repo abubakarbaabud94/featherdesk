@@ -22,6 +22,11 @@ pub use signal::{SIGNAL_WAIT, SignalIncoming, SignalLink, SignalListener};
 pub use signal::{SilentPeer, connect_silent};
 
 /// ALPN of sessions (controller → client).
+/// Log filter for the binaries: info, but iroh and its QUIC stack only at
+/// warn (at info they log every packet). `RUST_LOG` is layered on top, so it
+/// can still turn them up by name.
+pub const LOG_FILTER: &str = "info,iroh=warn,iroh_relay=warn,noq=warn,noq_proto=warn,tracing=warn";
+
 pub const ALPN: &[u8] = b"featherdesk/2";
 /// ALPN of the app ↔ server signal link; a session cannot open on it.
 pub const SIGNAL_ALPN: &[u8] = b"featherdesk-signal/2";

@@ -56,3 +56,26 @@ endpoint only during a session.
 - iroh features: `default-features = false, features = ["tls-ring"]` (no `metrics`, no
   `portmapper`). Without `portmapper` iroh does not ask the router for a port (UPnP/NAT-PMP);
   hole punching and relays still work.
+
+## After (Plan 8, Task 7, 2026-12-10)
+
+Same PC and method. Sizes from `scripts\release.ps1 -Server <test id>` (n0's relays):
+
+| | Size |
+|---|---|
+| `featherdesk-client.exe` | 4,717 KB (target ≤ 5,120 KB) |
+| `featherdesk.exe` | 4,676 KB |
+| `featherdesk-server.exe` | 5,792 KB |
+
+Memory (`scripts\mem-check.ps1`, offline on loopback, session direct, 1728×1080):
+
+| | Measured | Target |
+|---|---|---|
+| server idle | 2.6 MB | 15 MB |
+| client idle (code shown) | 3.0 MB | 10 MB |
+| controller idle (start window) | 3.3 MB | 15 MB |
+| client in a session | 87.4 MB | 90 MB |
+| controller in a session | 76.5 MB | 80 MB |
+
+Every row is within its target, so Plan 8 ships. The client session row is still the tight
+one (2.6 MB of headroom); most of it is the GPU encoder, as before iroh.

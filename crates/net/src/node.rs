@@ -12,7 +12,7 @@ use tokio::task::JoinSet;
 use crate::{ALPN, AUTH_WAIT, LISTENER_CLOSED, NetError, SIGNAL_ALPN, SIGNAL_WAIT, Secret, Session, SignalLink, other, transport};
 
 /// How long `Node::addr` waits for a relay and the first direct addresses.
-pub const ADDR_WAIT: Duration = Duration::from_secs(3);
+pub const ADDR_WAIT: Duration = Duration::from_secs(6);
 /// How long a session connection may take to set up.
 pub const SESSION_WAIT: Duration = Duration::from_secs(15);
 
@@ -113,6 +113,10 @@ pub fn decode_addr(b: &[u8]) -> Result<EndpointAddr, NetError> {
 pub struct Node {
     pub(crate) ep: Endpoint,
     relays_on: bool,
+    /// Our own relays when they are not n0's: hints for a server named by
+    /// `<id>@<ip:port>`, which is otherwise unreachable without lookup when
+    /// this node may not use IP (`relay_only`).
+    relay_hints: Vec<RelayUrl>,
 }
 
 impl Node {
@@ -143,7 +147,11 @@ impl Node {
             return Err(NetError::Other("this build cannot trust a self-signed relay (feature insecure-relay)".into()));
         }
         let ep = b.bind().await.map_err(other)?;
-        Ok(Node { ep, relays_on: cfg.relays != Relays::Off })
+        let relay_hints = match &cfg.relays {
+            Relays::Custom(urls) => urls.clone(),
+            _ => Vec::new(),
+        };
+        Ok(Node { ep, relays_on: cfg.relays != Relays::Off, relay_hints })
     }
 
     pub fn id(&self) -> EndpointId {
@@ -179,7 +187,8 @@ impl Node {
     /// Hello within `SIGNAL_WAIT`, or an error.
     pub async fn signal(&self, server: &Target) -> Result<SignalLink, NetError> {
         tokio::time::timeout(SIGNAL_WAIT, async {
-            let conn = self.ep.connect(server.addr(), SIGNAL_ALPN).await.map_err(other)?;
+            let addr = self.relay_hints.iter().fold(server.addr(), |a, u| a.with_relay_url(u.clone()));
+            let conn = self.ep.connect(addr, SIGNAL_ALPN).await.map_err(other)?;
             SignalLink::open(conn).await
         })
         .await

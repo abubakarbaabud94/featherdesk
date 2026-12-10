@@ -1,4 +1,4 @@
-# Running a server: limits, the log and the admin CLI (Plan 6)
+# Running a server: limits, the log and the admin CLI
 
 The server keeps a small record so that a person who runs a public server can see
 abuse and stop it. Everything below lives in the server's SQLite database
@@ -11,15 +11,17 @@ One row per request that reached a client (`sessions` table):
 - the controller's GitHub id, and when the request ended;
 - how it ended: `allowed`, `denied`, `reported`, `wrong code`, `cancelled` or
   `client left`;
-- for an allowed session: how long it ran, its path (`direct`, `relay` or
-  `tcp relay`) and how many bytes went through the relay.
+- for an allowed session: how long it ran (until either app said it ended).
+
+Since v0.2 the session itself never passes through the server: the apps connect to
+each other through iroh, directly or through a relay, so the server cannot say which
+path it took or how many bytes it carried. Rows from v0.1 keep their path and bytes.
 
 Never the content: screens, input and the session code stay end-to-end encrypted
-between the two PCs and are never seen by the server. The client's IP address is not
-logged either. A request the server refuses (see below) is not logged.
+between the two PCs and are never seen by the server. No IP address is logged. A request the server refuses (see below) is not logged.
 
-Reports (`reports` table) keep the reported GitHub id, the reporter's IP address and
-the time.
+Reports (`reports` table) keep the reported GitHub id, the reporting app's iroh ID
+(random per app run, not tied to a person) and the time.
 
 **Retention:** rows and reports older than `log_retention_days` (90) are deleted when
 the server starts and once a day after that.
@@ -32,17 +34,16 @@ In a `[limits]` table of the config; every key is optional:
 |---|---|---|
 | `min_account_age_days` | 30 | GitHub accounts younger than this cannot sign in |
 | `requests_per_day` | 50 | requests one account may send in 24 hours |
-| `relay_minutes_per_day` | 120 | relayed minutes one account may use in 24 hours; after that, sessions go direct or fail |
-| `logins_per_ip_per_hour` | 10 | sign-ins started from one IP address in an hour |
-| `tunnels_per_ip` | 32 | open TCP tunnels from one IP address |
-| `max_tunnels` | 1000 | open TCP tunnels in all |
+| `logins_per_id_per_hour` | 5 | sign-ins started by one app (one iroh ID) in an hour |
+| `logins_per_hour` | 300 | sign-ins started in all in an hour |
 | `log_retention_days` | 90 | days the log and the reports are kept |
 
 "24 hours" and "an hour" are rolling windows. Requests still waiting for an answer
-count toward `requests_per_day`. The relay budget is checked when a session is
-allowed, counting the minutes of the account's relayed sessions still running; an
-account may also have at most 2 relayed sessions running at once. A session that was
-given the relay keeps it until it ends, even past the budget. A refused controller is told why, for
+count toward `requests_per_day`. An app's iroh ID is new on every run, so
+`logins_per_id_per_hour` only slows a single run; `logins_per_hour` is the real cap,
+and one script making new IDs can use it up, so that real helpers wait until the hour
+passes ("too many logins; try again in an hour"). The server's own relays are not
+metered: relays are run by n0 or by whoever you list in `relays`. A refused controller is told why, for
 example "you have reached this server's limit of 50 requests in 24 hours; try again
 later". The person being helped never sees a refused request.
 
@@ -64,7 +65,7 @@ have signed in to this server once.
 | Command | Example output |
 |---|---|
 | `reports` | `@octo (id 583231): 2 report(s), last 2026-12-09 10:14 UTC, blocked` |
-| `sessions octo` | `2026-12-09 10:12 UTC  allowed  tcp relay  36 s  17.9 MB` (newest first, at most 20) |
+| `sessions octo` | `2026-12-09 10:12 UTC  allowed  36 s` (newest first, at most 20) |
 | `block octo` | `blocked @octo (id 583231); they are signed out and cannot log in` |
 | `unblock octo` | `unblocked @octo (id 583231)` |
 

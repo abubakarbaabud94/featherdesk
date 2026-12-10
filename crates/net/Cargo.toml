@@ -25,3 +25,7 @@ insecure-relay = ["iroh/test-utils"]
 [[test]]
 name = "relay"
 required-features = ["insecure-relay"]
+
+[dev-dependencies]
+iroh-relay = { version = "1.6", default-features = false, features = ["server"] }
+tokio = { version = "1.54.1", features = ["signal"] }

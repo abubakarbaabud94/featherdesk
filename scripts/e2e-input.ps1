@@ -48,10 +48,10 @@ Start-Sleep 3
 . "$PSScriptRoot\fd-common.ps1"
 Invoke-FdBuild $Repo
 $server = Start-FdServer $Repo $Log
-$c = Start-FdClient $Repo $Log $server.Fingerprint "c"
+$c = Start-FdClient $Repo $Log $server.Target "c"
 $code = Wait-FdCode "$Log\c.err"
 if (-not $code) { throw "the client showed no code (see $Log\c.err)" }
-$k = Start-FdController $Repo $Log $server.Fingerprint $code "k"
+$k = Start-FdController $Repo $Log $server.Target $code "k"
 $dialog = Find-FdRequest 10
 if ($dialog -eq [IntPtr]::Zero) { throw "no request dialog" }
 Invoke-FdClick $dialog $FdAllow

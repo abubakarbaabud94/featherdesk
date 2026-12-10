@@ -926,7 +926,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "featherdesk-client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "embed-resource",
@@ -941,7 +941,7 @@ dependencies = [
 
 [[package]]
 name = "featherdesk-controller"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "embed-resource",
@@ -958,10 +958,11 @@ dependencies = [
 
 [[package]]
 name = "featherdesk-net"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "featherdesk-proto",
  "iroh",
+ "iroh-relay",
  "log",
  "postcard",
  "ring",
@@ -973,7 +974,7 @@ dependencies = [
 
 [[package]]
 name = "featherdesk-platform"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "featherdesk-proto",
  "log",
@@ -983,7 +984,7 @@ dependencies = [
 
 [[package]]
 name = "featherdesk-proto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "postcard",
  "serde",
@@ -992,7 +993,7 @@ dependencies = [
 
 [[package]]
 name = "featherdesk-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "env_logger",

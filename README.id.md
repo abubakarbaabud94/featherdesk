@@ -11,34 +11,36 @@ bantuan yang selalu didampingi. Orang yang dibantu menjalankan satu exe kecil la
 mengeklik **Izinkan**; orang yang membantu bisa melihat dan mengendalikan layarnya.
 Tanpa instalasi, tanpa layanan latar belakang, dan terenkripsi end-to-end.
 
-**Status: v0.1.0.** Ketujuh bagian yang direncanakan sudah selesai. Hanya untuk
-Windows 10 dan 11.
+**Status: v0.2.0.** Sekarang memakai [iroh](https://github.com/n0-computer/iroh): tidak
+perlu IP publik atau port terbuka di mana pun. Hanya untuk Windows 10 dan 11.
 
 Seberapa ringan, diukur di satu PC (kolom "Memori" di Task Manager):
 
 | | Menunggu | Selama sesi 1080p |
 |---|---|---|
-| `featherdesk-client.exe`, orang yang dibantu | 2,2 MB | 86 MB |
-| `featherdesk.exe`, orang yang membantu | 2,3 MB | 69 MB |
-| `featherdesk-server` | 1,3 MB | di bawah 2 MB |
+| `featherdesk-client.exe`, orang yang dibantu | 3,0 MB | 87 MB |
+| `featherdesk.exe`, orang yang membantu | 3,3 MB | 77 MB |
+| `featherdesk-server` | 2,6 MB | tidak terlibat |
 
-Exe klien sekitar 2,6 MB. Sebagian besar memori selama sesi dipakai encoder dan decoder
+Exe klien sekitar 4,7 MB. Sebagian besar memori selama sesi dipakai encoder dan decoder
 video kartu grafis, yang hanya ada selama sesi berjalan.
 
 ## Mendapatkan featherdesk
 
-featherdesk butuh server yang bisa dijangkau kedua PC, dan tidak ada server publik:
-siapa pun yang menawarkan bantuan menjalankan servernya sendiri (`docs/self-host.md`,
-satu program di VPS kecil). Karena itu, zip rilis di GitHub tidak berisi server bawaan.
-Ada dua cara memakainya:
+featherdesk butuh server, dan tidak ada server publik: siapa pun yang menawarkan
+bantuan menjalankan servernya sendiri (`docs/self-host.md`). Server itu **tidak butuh IP
+publik atau port terbuka**: PC di rumah di balik router atau CGNAT sudah cukup, asalkan
+tetap menyala. Saat mulai, server menampilkan **ID**-nya, dan aplikasi menjangkau server
+lewat ID itu. Karena itu, zip rilis di GitHub tidak berisi server bawaan. Ada dua cara
+memakainya:
 
 - **Bagikan salinan yang dibuat untuk server Anda** (disarankan). Di PC yang ada Rust,
-  jalankan `.\scripts\release.ps1 -Server <host:port> -Fingerprint <64 hex>`. Salinan
-  itu langsung menemukan server Anda saat diklik dua kali, seperti dijelaskan di bawah.
+  jalankan `.\scripts\release.ps1 -Server <id server>`. Salinan itu langsung menemukan
+  server Anda saat diklik dua kali, seperti dijelaskan di bawah.
 - **Jalankan exe rilis dari terminal**, dengan menyebut servernya setiap kali:
   ```powershell
-  .\featherdesk-client.exe --server <host:port> --server-fingerprint <64 hex>
-  .\featherdesk.exe --server <host:port> --server-fingerprint <64 hex>
+  .\featherdesk-client.exe --server <id server>
+  .\featherdesk.exe --server <id server>
   ```
 
 Jika dijalankan tanpa server, exe akan memberi tahu lewat kotak pesan lalu keluar.
@@ -92,31 +94,42 @@ PowerShell: `Get-FileHash featherdesk-client.exe`.
 Kedua aplikasi bertemu lewat server kecil berdasarkan kode sesi. Server tidak pernah
 melihat empat karakter terakhir kode: karakter itu dicocokkan langsung antara kedua
 aplikasi (SPAKE2), sehingga server tidak bisa menyambungkan siapa pun ke siapa pun.
-Setelah itu layar, mouse, dan keyboard lewat koneksi QUIC terenkripsi antara kedua PC:
-- langsung, jika kedua PC bisa saling menjangkau (UDP hole punching melewati router
-  rumah);
-- jika tidak, lewat relay server, yang hanya meneruskan paket terenkripsi;
-- di jaringan yang memblokir UDP, di dalam koneksi TLS ke port TCP 443 server.
+Alamat sesi klien baru dikirim setelah **Izinkan**, dan aplikasi pembantu mencocokkannya
+dengan janji klien selama pencocokan itu, sehingga server juga tidak bisa menukar PC
+lain.
 
+Semua koneksi memakai [iroh](https://github.com/n0-computer/iroh) (QUIC terenkripsi,
+dialamatkan dengan kunci publik). Layar, mouse, dan keyboard lewat antara kedua PC:
+- langsung, jika iroh bisa membuka jalur di antara keduanya (hole punching melewati
+  router rumah, termasuk kebanyakan CGNAT);
+- jika tidak, lewat relay, yang hanya meneruskan paket terenkripsi. Bawaannya relay
+  publik milik n0, yang menurut n0 cocok untuk pengembangan dan pengujian serta dibatasi
+  kecepatannya. Untuk pemakaian yang lebih dari sesekali, jalankan relay sendiri
+  (`docs/self-host.md`, bagian "Relays"). Di jaringan yang memblokir UDP, relay bekerja
+  lewat HTTPS.
+
+Judul jendela orang yang membantu menampilkan "(through a relay)" jika sesi lewat relay.
 Bitrate video menyesuaikan dengan koneksi.
 
 Desain: `docs/superpowers/specs/` (berbahasa Inggris).
 
 ## Server Anda sendiri
 
-Siapa pun bisa menjalankan server: satu program dan satu file konfigurasi.
-`docs/self-host.md` (berbahasa Inggris) menjelaskan VPS, aplikasi OAuth GitHub,
-systemd, dan cara membuat aplikasi untuk server Anda dengan `scripts\release.ps1`.
+Siapa pun bisa menjalankan server: satu program dan satu file konfigurasi, di Windows
+atau Linux, tanpa IP publik dan tanpa port terbuka. `docs/self-host.md` (berbahasa
+Inggris) menjelaskan aplikasi OAuth GitHub, ID server, relay sendiri, dan cara membuat
+aplikasi untuk server Anda dengan `scripts\release.ps1`. Naik dari v0.1 berarti
+aplikasi baru: aplikasi v0.1 tidak bisa tersambung ke server v0.2.
 
 ## Pengamanan
 
 Server bisa bersifat publik, jadi server menangkal penyalahgunaan tanpa melihat isi
 apa pun:
 - Akun GitHub yang berumur kurang dari 30 hari tidak bisa masuk.
-- Setiap akun punya batas harian untuk jumlah permintaan dan menit sesi lewat relay.
-- Login dan tunnel TCP dibatasi per alamat IP.
+- Setiap akun punya batas harian untuk jumlah permintaan.
+- Login dibatasi per aplikasi dan secara total per jam.
 - Server mencatat satu baris per permintaan (siapa, kapan, bagaimana berakhir, berapa
-  lama, lewat jalur apa; tidak pernah layar atau input) dan menyimpannya 90 hari.
+  lama; tidak pernah layar, input, atau alamat IP) dan menyimpannya 90 hari.
 
 Tombol **Laporkan** di klien sampai ke orang yang menjalankan server, yang bisa memblokir
 akun dari command line: `featherdesk-server --config <file> block <user>`. Lihat
@@ -127,11 +140,10 @@ akun dari command line: `featherdesk-server --config <file> block <user>`. Lihat
 - **Satu monitor dalam satu waktu.** Orang yang membantu memilihnya di menu jendela.
   Hanya monitor yang tersambung ke kartu grafis utama yang terdaftar; di sebagian laptop
   dengan dua kartu grafis, monitor eksternal di kartu kedua belum bisa dilihat.
-- **Hanya IPv4.** Dua jaringan yang berbeda butuh server yang bisa dijangkau keduanya.
-- **Port UDP relay.** Jaringan yang mengizinkan UDP ke server tetapi memblokir port UDP
-  relay belum terdeteksi: sesi gagal jika tidak ada jalur langsung. Di jaringan yang
-  memblokir UDP sepenuhnya, semuanya lewat TCP 443. Itu berfungsi, tetapi dengan jeda
-  lebih besar.
+- **Server harus tetap menyala.** Boleh di rumah, tetapi jika mati, tidak ada yang bisa
+  tersambung.
+- **Relay bawaan.** Relay publik n0 dibatasi kecepatannya dan ditujukan untuk
+  pengembangan dan pengujian; sesi lewat relay bisa lambat atau ditolak saat relay sibuk.
 - **Jendela administrator.** Windows tidak mengizinkan program biasa mengetik atau
   mengeklik di jendela yang berjalan sebagai administrator (Task Manager, installer);
   judul jendela orang yang membantu lalu menampilkan "input blocked". Orang yang dibantu
@@ -152,12 +164,12 @@ akun dari command line: `featherdesk-server --config <file> block <user>`. Lihat
 cargo build --release
 ```
 
-Hasil build ini tidak berisi server bawaan. Jalankan dengan
-`--server <host:port> --server-fingerprint <64 hex>`, atau atur `FEATHERDESK_SERVER` dan
-`FEATHERDESK_SERVER_FINGERPRINT` saat build, seperti yang dilakukan
-`scripts\release.ps1`. Keduanya harus bersamaan: isi keduanya atau tidak sama sekali.
+Hasil build ini tidak berisi server bawaan. Jalankan dengan `--server <id server>`, atau
+atur `FEATHERDESK_SERVER` (dan bila perlu `FEATHERDESK_RELAYS`) saat build, seperti
+yang dilakukan `scripts\release.ps1`.
 
-Tes: `cargo test --workspace --features featherdesk-server/fake-github`. Skrip
+Tes: `cargo test --workspace --features featherdesk-server/fake-github,featherdesk-net/insecure-relay`
+(semuanya offline, lewat loopback). Skrip
 end-to-end di `scripts\` menjalankan semuanya di satu PC (`docs/dev/session-test.md`).
 GitHub Actions menjalankan build dan tes di setiap push dan pull request.
 

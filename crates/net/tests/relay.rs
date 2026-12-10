@@ -54,3 +54,25 @@ async fn relay_only_never_goes_direct() {
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(s.path(), Path::Relay);
 }
+
+/// A relay-only node reaches a server named as `<id>@<ip:port>` (no lookup):
+/// the server's IP is useless to it, so it must try the relays it shares.
+#[tokio::test(flavor = "current_thread")]
+async fn relay_only_node_reaches_server_by_target() {
+    let (_map, url, guard) = iroh::test_utils::run_relay_server().await.unwrap();
+    let _guard = iroh_relay_guard::Guard(Box::new(guard));
+    let cfg = |relay_only| NetConfig {
+        relays: Relays::Custom(vec![url.clone()]),
+        lookup: false,
+        relay_only,
+        bind: Some("127.0.0.1:0".parse().unwrap()),
+        insecure_relay_tls: true,
+    };
+    let server = SignalListener::bind(SecretKey::generate(), &cfg(false)).await.unwrap();
+    server.ready().await;
+    let target = Target { id: server.id(), direct: Some(server.local_addrs()[0]) };
+    let node = Node::bind(SecretKey::generate(), &cfg(true), &[]).await.unwrap();
+    let (link, incoming) = tokio::join!(node.signal(&target), tokio::time::timeout(Duration::from_secs(20), async { server.incoming().await.unwrap().finish().await }));
+    assert_eq!(link.expect("reached the server through the relay").remote_id(), server.id());
+    incoming.expect("the server saw the link").unwrap();
+}

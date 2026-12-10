@@ -5,26 +5,27 @@
   the zip to publish apart from it (e.g. in the release notes). Nothing is
   uploaded anywhere.
 
-  With -Server and -Fingerprint, the apps have that server built in (double-
-  click and go). Without them (the public release), they have none and are
-  started with --server and --server-fingerprint.
+  With -Server (the ID your server prints at start), the apps have that
+  server built in (double-click and go). Without it (the public release),
+  they have none and are started with --server. -Relays sets the relays the
+  apps use (comma-separated URLs; the default is n0's public relays).
+  The ID is not checked here: an app with a bad built-in ID says so at start.
 .EXAMPLE
-  .\scripts\release.ps1 -Server featherdesk.example.org:443 -Fingerprint 0123...cdef
+  .\scripts\release.ps1 -Server 3b6a27bc...e8f1
+.EXAMPLE
+  .\scripts\release.ps1 -Server 3b6a27bc...e8f1 -Relays https://relay.example.org
 .EXAMPLE
   .\scripts\release.ps1
 #>
 param(
   [string]$Server,
-  [string]$Fingerprint,
+  [string]$Relays,
   [string]$Out = "dist"
 )
 $ErrorActionPreference = "Stop"
 $Repo = Split-Path $PSScriptRoot -Parent
 
 $builtin = [bool]$Server
-if ([bool]$Server -ne [bool]$Fingerprint) { Write-Error "give -Server and -Fingerprint together, or neither (no built-in server)" -ErrorAction Continue; exit 2 }
-if ($builtin -and $Fingerprint -notmatch '^[0-9a-fA-F]{64}$') { Write-Error "the fingerprint must be 64 hex digits (the server prints it at start)" -ErrorAction Continue; exit 2 }
-if ($builtin -and ($Server -notmatch '^[^\s:]+:\d{1,5}$' -or [int]($Server -replace '^.*:', '') -gt 65535)) { Write-Error "the server must be host:port, e.g. featherdesk.example.org:443" -ErrorAction Continue; exit 2 }
 
 $version = (Select-String -Path "$Repo\Cargo.toml" -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
 $name = "featherdesk-$version"
@@ -32,16 +33,14 @@ $dir = Join-Path $Out $name
 
 # Set for this build only; cleared for a build without a server, so a value
 # left in the shell cannot slip into the public release.
-Remove-Item Env:FEATHERDESK_SERVER, Env:FEATHERDESK_SERVER_FINGERPRINT -ErrorAction SilentlyContinue
-if ($builtin) {
-  $env:FEATHERDESK_SERVER = $Server
-  $env:FEATHERDESK_SERVER_FINGERPRINT = $Fingerprint.ToLower()
-}
+Remove-Item Env:FEATHERDESK_SERVER, Env:FEATHERDESK_RELAYS -ErrorAction SilentlyContinue
+if ($builtin) { $env:FEATHERDESK_SERVER = $Server.Trim() }
+if ($Relays) { $env:FEATHERDESK_RELAYS = $Relays }
 try {
   & cmd /c "cargo build --release -p featherdesk-client -p featherdesk-controller -p featherdesk-server --target-dir `"$Repo\target\dist`" 2>&1"
   if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 } finally {
-  Remove-Item Env:FEATHERDESK_SERVER, Env:FEATHERDESK_SERVER_FINGERPRINT -ErrorAction SilentlyContinue
+  Remove-Item Env:FEATHERDESK_SERVER, Env:FEATHERDESK_RELAYS -ErrorAction SilentlyContinue
 }
 
 Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
@@ -65,7 +64,8 @@ $sums = Join-Path $Out "$name-SHA256SUMS.txt"
 @("$((Get-FileHash $zip -Algorithm SHA256).Hash.ToLower())  $(Split-Path $zip -Leaf)") + (Get-Content "$dir\SHA256SUMS.txt") |
   Set-Content $sums -Encoding ascii
 
-if ($builtin) { "server: $Server" } else { "server: none built in (start the apps with --server and --server-fingerprint)" }
+if ($builtin) { "server: $Server" } else { "server: none built in (start the apps with --server <server id>)" }
+if ($Relays) { "relays: $Relays" } else { "relays: n0's public relays" }
 foreach ($exe in "featherdesk-client.exe", "featherdesk.exe", "featherdesk-server.exe") {
   "{0}: {1:N0} KB" -f $exe, ((Get-Item "$dir\$exe").Length / 1KB)
 }

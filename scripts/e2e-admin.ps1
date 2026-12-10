@@ -19,14 +19,14 @@ function Stop-FdController($ctl) {
 
 Invoke-FdBuild $Repo
 $server = Start-FdServer $Repo $Log
-$client = Start-FdClient $Repo $Log $server.Fingerprint
+$client = Start-FdClient $Repo $Log $server.Target
 $clog = "$Log\client.err"
 $ctl = $null
 try {
   # 1: an allowed session is logged.
   $code = Wait-FdCode $clog
   if (-not $code) { throw "the client showed no code (see $clog)" }
-  $ctl = Start-FdController $Repo $Log $server.Fingerprint $code "ctl1"
+  $ctl = Start-FdController $Repo $Log $server.Target $code "ctl1"
   $dialog = Find-FdRequest 10
   $seen = @(Get-FdCodes $clog).Count
   if ($dialog -ne [IntPtr]::Zero) { Invoke-FdClick $dialog $FdAllow }
@@ -38,7 +38,7 @@ try {
 
   # 2: a Report is listed.
   $code = Wait-FdCode $clog $seen
-  $ctl = Start-FdController $Repo $Log $server.Fingerprint $code "ctl2"
+  $ctl = Start-FdController $Repo $Log $server.Target $code "ctl2"
   $dialog = Find-FdRequest 10
   $seen = @(Get-FdCodes $clog).Count
   if ($dialog -ne [IntPtr]::Zero) { Invoke-FdClick $dialog $FdReport }
@@ -52,7 +52,7 @@ try {
   $blocked = $out -match "^blocked @fake-helper"
   Remove-Item "$Log\appdata" -Recurse -ErrorAction SilentlyContinue
   $code = Wait-FdCode $clog $seen
-  $ctl = Start-FdController $Repo $Log $server.Fingerprint $code "ctl3"
+  $ctl = Start-FdController $Repo $Log $server.Target $code "ctl3"
   $refused = Wait-FdLog "$Log\ctl3.err" "blocked on this server" 10
   $dialog = Find-FdRequest 5
   Write-FdCheck "block refuses the login, no dialog" ($blocked -and $refused -and $dialog -eq [IntPtr]::Zero) $out
@@ -61,7 +61,7 @@ try {
   # 4: unblocking lets the account sign in again.
   $out = Invoke-FdAdmin $Repo $Log @("unblock", "fake-helper")
   $unblocked = $out -match "^unblocked @fake-helper"
-  $ctl = Start-FdController $Repo $Log $server.Fingerprint $code "ctl4"
+  $ctl = Start-FdController $Repo $Log $server.Target $code "ctl4"
   Write-FdCheck "unblock lets it sign in" ($unblocked -and (Wait-FdLog "$Log\ctl4.err" "signed in as @fake-helper" 10)) $out
 } finally {
   if ($ctl -and -not $ctl.HasExited) { Stop-Process -Id $ctl.Id -ErrorAction SilentlyContinue }

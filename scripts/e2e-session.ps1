@@ -14,14 +14,14 @@ $script:FdFailed = $false
 
 Invoke-FdBuild $Repo
 $server = Start-FdServer $Repo $Log
-$client = Start-FdClient $Repo $Log $server.Fingerprint
+$client = Start-FdClient $Repo $Log $server.Target
 $clog = "$Log\client.err"
 $ctl = $null
 try {
   # 1 + 2: a good code; nothing before Allow, then the session.
   $code = Wait-FdCode $clog
   if (-not $code) { throw "the client showed no code (see $clog)" }
-  $ctl = Start-FdController $Repo $Log $server.Fingerprint $code "ctl1"
+  $ctl = Start-FdController $Repo $Log $server.Target $code "ctl1"
   $dialog = Find-FdRequest 10
   Start-Sleep 3
   Write-FdCheck "no session before Allow" (-not (Select-String -Path "$Log\ctl1.err" -Pattern "remote screen" -Quiet))
@@ -34,7 +34,7 @@ try {
 
   # 3: Deny.
   $code = Wait-FdCode $clog $seen
-  $ctl = Start-FdController $Repo $Log $server.Fingerprint $code "ctl2"
+  $ctl = Start-FdController $Repo $Log $server.Target $code "ctl2"
   $dialog = Find-FdRequest 10
   $seen = @(Get-FdCodes $clog).Count
   if ($dialog -ne [IntPtr]::Zero) { Invoke-FdClick $dialog $FdDeny }
@@ -46,7 +46,7 @@ try {
   $code = Wait-FdCode $clog $seen
   $wrong = $code.Substring(0, 9) + $(if ($code.Substring(9) -eq "2222") { "3333" } else { "2222" })
   $seen = @(Get-FdCodes $clog).Count
-  $ctl = Start-FdController $Repo $Log $server.Fingerprint $wrong "ctl3"
+  $ctl = Start-FdController $Repo $Log $server.Target $wrong "ctl3"
   $dialog = Find-FdRequest 5
   Write-FdCheck "wrong code shows no dialog" ($dialog -eq [IntPtr]::Zero)
   Write-FdCheck "wrong code is reported to the controller" (Wait-FdLog "$Log\ctl3.err" "Wrong code" 5)

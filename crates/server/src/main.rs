@@ -13,7 +13,7 @@ use featherdesk_server::rendezvous::serve_limited;
 use featherdesk_server::store::Store;
 
 fn main() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,iroh=warn,iroh_relay=warn,noq=warn,noq_proto=warn,tracing=warn")).init();
+    env_logger::Builder::new().parse_filters(featherdesk_net::LOG_FILTER).parse_env("RUST_LOG").init();
     if let Err(e) = run() {
         if e.downcast_ref::<admin::UsageError>().is_some() {
             eprintln!("{e}");

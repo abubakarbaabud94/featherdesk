@@ -66,7 +66,7 @@ struct Args {
 
 fn main() {
     featherdesk_platform::windows::attach_parent_console();
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    env_logger::Builder::new().parse_filters(featherdesk_net::LOG_FILTER).parse_env("RUST_LOG").init();
     if let Err(e) = run() {
         featherdesk_platform::windows::startup_error("featherdesk", &format!("{e:#}"));
         std::process::exit(1);

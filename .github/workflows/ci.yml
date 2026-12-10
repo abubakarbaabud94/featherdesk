@@ -15,8 +15,11 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # Server tests sign in through a fake GitHub (no network, no secrets).
-  FEATURES: featherdesk-server/fake-github
+  # Server tests sign in through a fake GitHub (no network, no secrets); the
+  # relay tests run iroh's relay on loopback with a self-signed certificate,
+  # which insecure-relay trusts (test builds only, never the release job).
+  # Nothing here reaches the internet: every test endpoint is on loopback.
+  FEATURES: featherdesk-server/fake-github,featherdesk-net/insecure-relay
 
 jobs:
   test:
@@ -55,8 +58,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      # No server built in, as in the published release. Fails if the client
-      # exe is over its 5 MB budget.
+      # No server built in, as in the published release, and n0's public
+      # relays. Fails if the client exe is over its 5 MB budget.
       - name: Build the release zip
         run: .\scripts\release.ps1
 

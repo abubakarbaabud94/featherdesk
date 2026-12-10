@@ -10,32 +10,35 @@ A featherweight, open-source, attended remote desktop for Windows, written in Ru
 The person being helped runs one small exe and clicks **Allow**; the helper sees and
 controls their screen. No install, no background service, end-to-end encrypted.
 
-**Status: v0.1.0.** All seven planned parts are done. Windows 10 and 11 only.
+**Status: v0.2.0.** Now on [iroh](https://github.com/n0-computer/iroh): no public IP
+or open port needed anywhere. Windows 10 and 11 only.
 
 How light it is, measured on one PC (Task Manager's "Memory"):
 
 | | Waiting | During a 1080p session |
 |---|---|---|
-| `featherdesk-client.exe`, the person being helped | 2.2 MB | 86 MB |
-| `featherdesk.exe`, the helper | 2.3 MB | 69 MB |
-| `featherdesk-server` | 1.3 MB | under 2 MB |
+| `featherdesk-client.exe`, the person being helped | 3.0 MB | 87 MB |
+| `featherdesk.exe`, the helper | 3.3 MB | 77 MB |
+| `featherdesk-server` | 2.6 MB | not involved |
 
-The client exe is about 2.6 MB. Most of the session memory is the graphics card's
+The client exe is about 4.7 MB. Most of the session memory is the graphics card's
 video encoder and decoder, which exist only while a session runs.
 
 ## Getting featherdesk
 
-featherdesk needs a server that both PCs can reach, and there is no public one: whoever
-offers help runs their own (`docs/self-host.md`, one binary on a small VPS). So the
-release zip on GitHub has no server built in. Two ways to use it:
+featherdesk needs a server, and there is no public one: whoever offers help runs their
+own (`docs/self-host.md`). The server needs **no public IP and no open port**: a PC at
+home behind a router or CGNAT is enough, as long as it stays on. It prints its **ID**
+at start, and the apps reach it by that ID. So the release zip on GitHub has no server
+built in. Two ways to use it:
 
 - **Hand out copies built for your server** (recommended). On a PC with Rust, run
-  `.\scripts\release.ps1 -Server <host:port> -Fingerprint <64 hex>`. Those copies find
-  your server on a double-click, as described below.
+  `.\scripts\release.ps1 -Server <server id>`. Those copies find your server on a
+  double-click, as described below.
 - **Use the release exes from a terminal**, naming the server each time:
   ```powershell
-  .\featherdesk-client.exe --server <host:port> --server-fingerprint <64 hex>
-  .\featherdesk.exe --server <host:port> --server-fingerprint <64 hex>
+  .\featherdesk-client.exe --server <server id>
+  .\featherdesk.exe --server <server id>
   ```
 
 Started with no server, an exe says so in a message box and exits.
@@ -81,31 +84,40 @@ published with the release, not with the copy inside the zip. In PowerShell:
 
 The apps meet through a small server by the session code. The server never sees the
 last four characters of the code: they are checked between the two apps (SPAKE2), so
-the server cannot connect anyone to anyone. Screen, mouse and keyboard then go over an
-encrypted QUIC link between the two PCs:
-- directly, when the two PCs can reach each other (UDP hole punching through home
-  routers);
-- otherwise through the server's relay, which only passes encrypted packets on;
-- on networks that block UDP, inside a TLS connection to the server's TCP port 443.
+the server cannot connect anyone to anyone. The client's session address is sent only
+after **Allow**, and the controller checks it against what the client committed to
+during that check, so the server cannot swap in another PC either.
 
+Every connection is [iroh](https://github.com/n0-computer/iroh) (encrypted QUIC,
+addressed by public key). Screen, mouse and keyboard go between the two PCs:
+- directly, when iroh can open a path between them (hole punching through home
+  routers, including most CGNATs);
+- otherwise through a relay, which only passes encrypted packets on. By default these
+  are n0's public relays, which n0 describes as suitable for development and testing
+  and which are rate-limited. For more than occasional use, run your own relay
+  (`docs/self-host.md`, "Relays"). On networks that block UDP, relays work over HTTPS.
+
+The helper's window title says "(through a relay)" when the session is relayed.
 Video adapts its bitrate to the connection.
 
 Design: `docs/superpowers/specs/`.
 
 ## Your own server
 
-Anyone can run a server: one binary and one config file. `docs/self-host.md` covers
-the VPS, the GitHub OAuth app, systemd, and building the apps for your server with
-`scripts\release.ps1`.
+Anyone can run a server: one binary and one config file, on Windows or Linux, with
+no public IP and no open port. `docs/self-host.md` covers the GitHub OAuth app, the
+server ID, your own relays, and building the apps for your server with
+`scripts\release.ps1`. Upgrading from v0.1 means new apps: v0.1 apps cannot connect
+to a v0.2 server.
 
 ## Safeguards
 
 A server can be public, so it guards against abuse without seeing any content:
 - GitHub accounts younger than 30 days cannot sign in.
-- Each account has a daily limit of requests and of relayed minutes.
-- Sign-ins and TCP tunnels are limited per IP address.
-- The server logs one line per request (who, when, how it ended, how long, which path;
-  never screens or input) and keeps it for 90 days.
+- Each account has a daily limit of requests.
+- Sign-ins are limited per app and in total per hour.
+- The server logs one line per request (who, when, how it ended, how long; never
+  screens, input or IP addresses) and keeps it for 90 days.
 
 The client's **Report** button reaches the person running the server, who can block an
 account from the command line: `featherdesk-server --config <file> block <user>`. See
@@ -116,11 +128,9 @@ account from the command line: `featherdesk-server --config <file> block <user>`
 - **One monitor at a time.** The helper picks which one in the window menu. Only
   monitors driven by the main graphics card are listed; on some laptops with two
   graphics cards, an external monitor on the second card cannot be viewed yet.
-- **IPv4 only.** Two different networks need a server both can reach.
-- **The relay's UDP port.** A network that lets UDP reach the server but blocks the
-  relay's UDP port is not detected yet: the session fails when no direct path works.
-  On networks that block UDP entirely, everything goes over TCP 443. That works, with
-  more delay.
+- **The server must stay on.** It can be at home, but if it is off, nobody can connect.
+- **Default relays.** n0's public relays are rate-limited and meant for development and
+  testing; a relayed session may be slow or refused when they are busy.
 - **Administrator windows.** Windows does not let a normal program type into or click
   elevated windows (Task Manager, installers); the helper's title then says "input
   blocked". The person being helped can press **Restart as administrator** and approve
@@ -138,12 +148,12 @@ account from the command line: `featherdesk-server --config <file> block <user>`
 cargo build --release
 ```
 
-These builds have no server built in. Start them with
-`--server <host:port> --server-fingerprint <64 hex>`, or set `FEATHERDESK_SERVER` and
-`FEATHERDESK_SERVER_FINGERPRINT` when building, as `scripts\release.ps1` does. Both go
-together: give both or neither.
+These builds have no server built in. Start them with `--server <server id>`, or set
+`FEATHERDESK_SERVER` (and optionally `FEATHERDESK_RELAYS`) when building, as
+`scripts\release.ps1` does.
 
-Tests: `cargo test --workspace --features featherdesk-server/fake-github`. The
+Tests: `cargo test --workspace --features featherdesk-server/fake-github,featherdesk-net/insecure-relay`
+(all offline, on loopback). The
 end-to-end scripts in `scripts\` run everything on one PC (`docs/dev/session-test.md`).
 GitHub Actions builds and tests every push and pull request.
 

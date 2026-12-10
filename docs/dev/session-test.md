@@ -1,15 +1,14 @@
-# Session test (Plan 3: server, session code, Allow)
+# Session test (server, session code, Allow; on iroh since Plan 8)
 
 ## Automated, on one PC
 
 ```powershell
 .\scripts\e2e-session.ps1   # 8 checks, PASS/FAIL each
 .\scripts\e2e-input.ps1     # "hi" typed and Shift released, now through the server
-.\scripts\e2e-relay.ps1     # Plan 4: a session through the server's UDP relay (4 checks)
-.\scripts\e2e-tcp.ps1       # Plan 5: sessions through the server's TCP relay (8 checks)
+.\scripts\e2e-relay.ps1     # Plan 8: a session through a local iroh relay (4 checks)
 .\scripts\e2e-admin.ps1     # Plan 6: the log, reports and blocks via the admin CLI (4 checks)
 .\scripts\mem-check.ps1     # Plan 7: every process against the memory targets (5 rows)
-.\scripts\release.ps1 -Server <host:port> -Fingerprint <64 hex>   # Plan 7: dist\ zip
+.\scripts\release.ps1 -Server <server id>   # dist\ zip
 ```
 
 `mem-check.ps1` measures, 15 s each with `measure-mem.ps1`: the server, the client and
@@ -25,28 +24,24 @@ controller during a session. It prints PASS/FAIL against the design's targets.
    this server" in its log) and the client shows no request within 5 s;
 4. after `unblock fake-helper`, a controller signs in again.
 
-`e2e-tcp.ps1` runs two rounds: A with both apps on `--force-tcp` (as when UDP is
-blocked on both sides), B with only the controller on `--force-tcp` (the server bridges
-the client's UDP relay end and the controller's TCP end). Each round checks:
+`e2e-relay.ps1` starts a local relay (`cargo run -p featherdesk-net --example
+dev-relay`, plain HTTP on loopback), sets the server and both apps to use it
+(`relays = [...]`, `--relay <url>`) and runs the controller with `--force-relay`, so
+the session can only go through the relay. It checks:
 
-1. the controller logs `connected through the TCP relay`;
+1. the controller logs `connected (relay)`;
 2. the session runs (`remote screen`);
-3. the server logs `session @fake-helper → <id>: … tcp relay, <x> MB` with x > 0;
+3. after the window closes, the controller logs `session ended: <n> s, relay`;
 4. the client shows a new code afterwards.
 
-`e2e-relay.ps1` runs the controller with `--force-relay` and checks:
-
-1. the controller logs `connected through the relay`;
-2. the session runs (`remote screen`);
-3. the server logs `session @fake-helper → <id>: … relay, <x> MB` with x > 0;
-4. the client shows a new code afterwards.
-
-The two other scripts now go direct over the shared socket (`connected directly to
-127.0.0.1:…`). Hole punching between two real networks is checked by hand:
-`docs/dev/nat-test.md`.
+The other scripts run offline with `--no-relay` (no relays, no address lookup) and go
+direct on loopback (`connected (direct)`). NAT traversal between two real networks is
+checked by hand (below, "Friend test").
 
 Both build `featherdesk-server` with `--features fake-github` into `target\fake-github`
-(so it never replaces a real release build) and run it on `127.0.0.1:47100`. With that
+(so it never replaces a real release build) and run it on loopback with no relays
+(`bind = "127.0.0.1:0"`, `relays = []`, `address_lookup = false`); the apps get
+`--server <id>@127.0.0.1:<port>` from its startup output. With that
 feature every controller is logged in at once as `@fake-helper`; never run such a build
 in public. The controller runs with `APPDATA` pointing into the log folder, so the fake
 login never touches your own.
@@ -165,3 +160,11 @@ These need a person (and for the first one, the owner's GitHub OAuth app):
    server set. One from `scripts\release.ps1` shows a code straight away.
 9. **Indonesian.** Start the client with `FEATHERDESK_LANG=id`: the code window, the
    request dialog and the session banner are in Indonesian, with no text cut off.
+10. **Friend test (two homes).** Both PCs in different homes, both behind NAT (CGNAT
+    is fine), the server on a third machine or on one of the two, all with the default
+    relays (n0's). Build the apps with `release.ps1 -Server <id>` and hand the client
+    to the other person. Check: the client shows a code by double-click; the request,
+    Allow, the screen and input work; the controller's title says "(through a relay)"
+    only when the path is a relay. Write down which path it took (`connected (direct)`
+    or `connected (relay)` in the controller's log, and `session ended: <n> s, <path>`)
+    and the date, here.

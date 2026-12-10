@@ -30,7 +30,7 @@ function Write-FdRow([string]$What, [double]$Mb, [double]$Target) {
 
 Invoke-FdBuild $Repo
 $server = Start-FdServer $Repo $Log
-$client = Start-FdClient $Repo $Log $server.Fingerprint
+$client = Start-FdClient $Repo $Log $server.Target
 $idle = $null; $ctl = $null
 try {
   $code = Wait-FdCode "$Log\client.err"
@@ -40,7 +40,7 @@ try {
   $saved = $env:APPDATA; $env:APPDATA = "$Log\appdata"
   New-Item -ItemType Directory -Force $env:APPDATA | Out-Null
   try {
-    $idle = Start-Process "$Repo\target\release\featherdesk.exe" -ArgumentList "--server", "127.0.0.1:$FdPort", "--server-fingerprint", $server.Fingerprint `
+    $idle = Start-Process "$Repo\target\release\featherdesk.exe" -ArgumentList "--server", $server.Target, "--no-relay" `
       -RedirectStandardOutput "$Log\idle.out" -RedirectStandardError "$Log\idle.err" -PassThru
   } finally { $env:APPDATA = $saved }
   if (-not (Wait-FdLog "$Log\idle.err" "signed in as" 10)) { throw "the controller did not sign in (see $Log\idle.err)" }
@@ -51,7 +51,7 @@ try {
   Stop-Process -Id $idle.Id -ErrorAction SilentlyContinue
 
   # During a session.
-  $ctl = Start-FdController $Repo $Log $server.Fingerprint $code "ctl"
+  $ctl = Start-FdController $Repo $Log $server.Target $code "ctl"
   $dialog = Find-FdRequest 10
   if ($dialog -eq [IntPtr]::Zero) { throw "no request dialog" }
   Invoke-FdClick $dialog $FdAllow

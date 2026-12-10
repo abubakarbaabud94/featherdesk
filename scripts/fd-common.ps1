@@ -68,6 +68,22 @@ function Start-FdClient([string]$Repo, [string]$Log, [string]$Target, [string]$N
     -RedirectStandardOutput "$Log\$Name.out" -RedirectStandardError "$Log\$Name.err" -PassThru -NoNewWindow
 }
 
+# Builds and starts the local dev relay (plain HTTP on loopback); returns
+# @{ Process; Url }.
+function Start-FdRelay([string]$Repo, [string]$Log) {
+  & cmd /c "cargo build --release -p featherdesk-net --example dev-relay 2>&1" | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "cargo build (dev relay) failed" }
+  $p = Start-Process "$Repo\target\release\examples\dev-relay.exe" `
+    -RedirectStandardOutput "$Log\relay.out" -RedirectStandardError "$Log\relay.err" -PassThru -WindowStyle Hidden
+  for ($i = 0; $i -lt 100; $i++) {
+    Start-Sleep -Milliseconds 100
+    $m = Select-String -Path "$Log\relay.out" -Pattern "relay: (\S+)" -ErrorAction SilentlyContinue
+    if ($m) { return @{ Process = $p; Url = $m.Matches[0].Groups[1].Value } }
+  }
+  Stop-Process -Id $p.Id -ErrorAction SilentlyContinue
+  throw "the relay printed no URL (see $Log\relay.err)"
+}
+
 # The session codes the client has shown so far, oldest first, as "123456789K7QX".
 function Get-FdCodes([string]$LogFile) {
   $m = Select-String -Path $LogFile -Pattern "code: (\d{3}) (\d{3}) (\d{3})\D+(\w{4})" -ErrorAction SilentlyContinue

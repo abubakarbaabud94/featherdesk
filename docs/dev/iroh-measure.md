@@ -77,5 +77,17 @@ Memory (`scripts\mem-check.ps1`, offline on loopback, session direct, 1728×1080
 | client in a session | 87.4 MB | 90 MB |
 | controller in a session | 76.5 MB | 80 MB |
 
+With relays on (`mem-check.ps1 -Relay`: a local dev relay that the server and both apps
+use, so every endpoint holds a relay connection as shipped; the session itself still goes
+direct on loopback):
+
+| | Measured | Target |
+|---|---|---|
+| server idle | 2.8 MB | 15 MB |
+| client idle (code shown) | 3.6 MB | 10 MB |
+| controller idle (start window) | 3.7 MB | 15 MB |
+| client in a session | 86.8 MB | 90 MB |
+| controller in a session | 71.1 MB | 80 MB |
+
 Every row is within its target, so Plan 8 ships. The client session row is still the tight
 one (2.6 MB of headroom); most of it is the GPU encoder, as before iroh.

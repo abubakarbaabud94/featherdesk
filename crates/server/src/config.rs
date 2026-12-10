@@ -64,6 +64,17 @@ const REMOVED: &[&str] = &["listen", "relay_listen", "tcp_fallback", "identity_f
 const REMOVED_LIMITS: &[&str] = &["relay_minutes_per_day", "logins_per_ip_per_hour", "tunnels_per_ip", "max_tunnels"];
 
 impl Config {
+    /// The config with relative `secret_key_file` and `database` taken from
+    /// `dir` (the config file's folder), not the working directory.
+    pub fn anchored(mut self, dir: &std::path::Path) -> Config {
+        for p in [&mut self.secret_key_file, &mut self.database] {
+            if p.is_relative() {
+                *p = dir.join(&*p);
+            }
+        }
+        self
+    }
+
     pub fn from_toml(text: &str) -> anyhow::Result<Config> {
         if let Ok(table) = text.parse::<toml::Table>() {
             let limits = table.get("limits").and_then(|l| l.as_table());
@@ -95,6 +106,20 @@ github_client_id = \"c\"
         assert_eq!(c.github_client_id, "<your OAuth app client id>");
         assert_eq!(c.limits, Limits::default());
         assert!(Config::from_toml("database = 5").is_err());
+    }
+
+    /// A key file found by the working directory would change with how the
+    /// server is started (a service, a scheduled task) and silently make a
+    /// new server ID: relative paths are taken from the config file's folder.
+    #[test]
+    fn relative_paths_are_beside_the_config() {
+        let dir = std::path::Path::new("/srv/fd");
+        let c = Config::from_toml(MINIMAL).unwrap().anchored(dir);
+        assert_eq!(c.secret_key_file, dir.join("featherdesk-server.key"));
+        assert_eq!(c.database, dir.join("b"));
+        let abs = if cfg!(windows) { "C:/keys/k.key" } else { "/keys/k.key" };
+        let c = Config::from_toml(&format!("{MINIMAL}secret_key_file = \"{abs}\"\n")).unwrap().anchored(dir);
+        assert_eq!(c.secret_key_file, PathBuf::from(abs));
     }
 
     #[test]

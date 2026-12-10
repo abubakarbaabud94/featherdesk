@@ -29,16 +29,19 @@ use gate::{FrameGate, GateDecision};
 use login::TokenFile;
 use start_ui::{StartEvent, StartHandle, StartUpdate};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use window::{Event, SendHwnd, TIMER_TITLE, WM_BLOCKED, WM_ENDED, WM_FRAMES, WM_MONITORS};
+use window::{Event, SendHwnd, TIMER_TITLE, WM_BLOCKED, WM_ENDED, WM_FRAMES, WM_MONITORS, WM_PATH};
 
 /// The client's latest monitor list, from the network thread to the window.
 static MONITORS: Mutex<Option<(Vec<MonitorInfo>, u8)>> = Mutex::new(None);
 
-/// How the session travels, from the network thread to the window title.
+/// How the session travels now, from the network thread to the window title.
 static PATH: Mutex<Option<Path>> = Mutex::new(None);
 
 /// How often to ask again for a keyframe while waiting for one.
 const KEYFRAME_RETRY: Duration = Duration::from_millis(500);
+/// How often the network thread checks whether the path changed (a session
+/// usually starts on a relay and goes direct once hole punching works).
+const PATH_CHECK: Duration = Duration::from_secs(2);
 /// How long the "input blocked" note stays in the title.
 const BLOCKED_NOTE: u32 = 3000;
 /// End reason meaning the client is relaunching as administrator.
@@ -208,10 +211,7 @@ fn run() -> Result<()> {
         return Ok(());
     };
 
-    let title = match *PATH.lock().unwrap() {
-        Some(Path::Relay) => format!("featherdesk — {peer} (through a relay)"),
-        _ => format!("featherdesk — {peer}"),
-    };
+    let mut title = viewer_title(&peer, PATH.lock().unwrap().unwrap_or(Path::Direct));
     let hwnd = window::create(&title, 1280, 720)?;
     let hook = hook::install(hwnd)?;
     let (w, h) = window::client_size(hwnd);
@@ -249,6 +249,10 @@ fn run() -> Result<()> {
         Event::InputBlocked => {
             window::set_title(hwnd, &format!("{title} — input blocked: an administrator window is in front"));
             window::start_timer(hwnd, TIMER_TITLE, BLOCKED_NOTE);
+        }
+        Event::PathChanged => {
+            title = viewer_title(&peer, PATH.lock().unwrap().unwrap_or(Path::Direct));
+            window::set_title(hwnd, &title);
         }
         Event::Timer(id) => {
             window::stop_timer(hwnd, id);
@@ -288,6 +292,14 @@ fn run() -> Result<()> {
         std::process::exit(code);
     }
     Ok(())
+}
+
+/// The viewer's title: the client's ID, and the path while it is a relay.
+fn viewer_title(peer: &str, path: Path) -> String {
+    match path {
+        Path::Relay => format!("featherdesk — {peer} (through a relay)"),
+        Path::Direct => format!("featherdesk — {peer}"),
+    }
 }
 
 /// What the start window says about an outcome other than Allowed.
@@ -446,8 +458,19 @@ async fn network(
     mut cmd_rx: UnboundedReceiver<Command>,
     hwnd: SendHwnd,
 ) -> Option<String> {
+    let mut path = session.path();
+    let mut path_check = tokio::time::interval(PATH_CHECK);
     loop {
         tokio::select! {
+            _ = path_check.tick() => {
+                let now = session.path();
+                if now != path {
+                    path = now;
+                    log::info!("path now {}", connect::path_text(now));
+                    *PATH.lock().unwrap() = Some(now);
+                    window::post(hwnd, WM_PATH);
+                }
+            }
             f = session.recv_frame() => match f {
                 Ok(Some(f)) => {
                     match frames.try_send(f) {
@@ -507,6 +530,12 @@ async fn network(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn title_names_a_relay_only_while_relayed() {
+        assert_eq!(viewer_title("123 456 789", Path::Direct), "featherdesk — 123 456 789");
+        assert_eq!(viewer_title("123 456 789", Path::Relay), "featherdesk — 123 456 789 (through a relay)");
+    }
 
     #[test]
     fn focus_loss_sends_release_all() {

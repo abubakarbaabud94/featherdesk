@@ -22,6 +22,8 @@ pub const WM_HOOKKEY: u32 = WM_APP + 3;
 pub const WM_BLOCKED: u32 = WM_APP + 4;
 /// Posted by the network thread when the client sent its monitor list.
 pub const WM_MONITORS: u32 = WM_APP + 5;
+/// Posted by the network thread when the session's path changed (see `PATH`).
+pub const WM_PATH: u32 = WM_APP + 6;
 /// System menu item: send Win key and Alt+Tab to the remote side.
 pub const IDM_PASSTHROUGH: u32 = 0x0010;
 /// System menu items for the client's monitors: item `i` is
@@ -51,6 +53,8 @@ pub enum Event {
     InputBlocked,
     /// The client sent a new monitor list.
     Monitors,
+    /// The session moved between direct and relay.
+    PathChanged,
     /// The user picked monitor `n` (0-based) in the window menu.
     SelectMonitor(u8),
     Timer(usize),
@@ -143,6 +147,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             dispatch(Event::SelectMonitor(monitor_of(wparam.0 as u32 & 0xFFF0).unwrap_or(0)))
         }
         WM_MONITORS => dispatch(Event::Monitors),
+        WM_PATH => dispatch(Event::PathChanged),
         WM_FRAMES => dispatch(Event::Frames),
         WM_ENDED => dispatch(Event::Ended),
         WM_SIZE => dispatch(Event::Resized((lparam.0 & 0xFFFF) as u32, ((lparam.0 >> 16) & 0xFFFF) as u32)),

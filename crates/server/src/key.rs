@@ -15,7 +15,9 @@ pub fn load_or_create_key(path: &Path) -> anyhow::Result<SecretKey> {
             let key = SecretKey::generate();
             let hex: String = key.to_bytes().iter().map(|b| format!("{b:02x}")).collect();
             std::fs::write(path, hex + "\n").with_context(|| format!("cannot write {}", path.display()))?;
-            log::info!("created a new server key in {}", path.display());
+            // On stdout, not only the log: a new key is a new server ID, and
+            // apps built for an earlier one will not find this server.
+            println!("created a NEW server key in {} (a new server ID: apps built for another ID will not connect)", path.display());
             Ok(key)
         }
         Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),

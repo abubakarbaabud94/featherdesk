@@ -59,7 +59,9 @@ fn net_config(cfg: &Config) -> Result<NetConfig> {
 fn run() -> Result<()> {
     let (path, command) = parse_args()?;
     let text = std::fs::read_to_string(&path).with_context(|| format!("cannot read {path}"))?;
-    let cfg = Config::from_toml(&text).with_context(|| format!("bad config {path}"))?;
+    let dir = std::path::Path::new(&path).parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let cfg = Config::from_toml(&text).with_context(|| format!("bad config {path}"))?.anchored(&dir);
     if !command.is_empty() {
         let store = Store::open(&cfg.database).with_context(|| format!("cannot open {}", cfg.database.display()))?;
         return admin::run(&store, &command, &mut std::io::stdout());

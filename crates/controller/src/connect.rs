@@ -253,8 +253,11 @@ mod tests {
         let client = Node::bind(SecretKey::generate(), &cfg(false), &[ALPN]).await.unwrap();
         let me = Node::bind(SecretKey::generate(), &cfg(true), &[]).await.unwrap();
         let auth = Secret::generate();
-        let addr = client.addr().await;
-        let (theirs, mine) = tokio::join!(client.accept_authorized(me.id(), &auth), establish(&me, addr, &auth));
+        // Name the relay outright: the client's own address may not carry it
+        // yet, and a relay-only node with no relay to try would wait forever.
+        let addr = client.addr().await.with_relay_url(url.clone());
+        let both = async { tokio::join!(client.accept_authorized(me.id(), &auth), establish(&me, addr, &auth)) };
+        let (theirs, mine) = tokio::time::timeout(Duration::from_secs(30), both).await.expect("no relay session in 30 s");
         theirs.unwrap();
         assert_eq!(mine.unwrap().path(), Path::Relay);
     }

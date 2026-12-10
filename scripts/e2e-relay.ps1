@@ -13,17 +13,8 @@ Get-ChildItem $Log -Filter *.err -ErrorAction SilentlyContinue | Remove-Item
 $script:FdFailed = $false
 
 Invoke-FdBuild $Repo
-& cmd /c "cargo build --release -p featherdesk-net --example dev-relay 2>&1" | Out-Null
-if ($LASTEXITCODE -ne 0) { throw "cargo build (dev relay) failed" }
-$relay = Start-Process "$Repo\target\release\examples\dev-relay.exe" `
-  -RedirectStandardOutput "$Log\relay.out" -RedirectStandardError "$Log\relay.err" -PassThru -WindowStyle Hidden
-$url = $null
-for ($i = 0; $i -lt 100 -and -not $url; $i++) {
-  Start-Sleep -Milliseconds 100
-  $m = Select-String -Path "$Log\relay.out" -Pattern "relay: (\S+)" -ErrorAction SilentlyContinue
-  if ($m) { $url = $m.Matches[0].Groups[1].Value }
-}
-if (-not $url) { Stop-Process -Id $relay.Id -ErrorAction SilentlyContinue; throw "the relay printed no URL (see $Log\relay.err)" }
+$relayRun = Start-FdRelay $Repo $Log
+$relay = $relayRun.Process; $url = $relayRun.Url
 
 $server = $null; $client = $null; $ctl = $null
 try {

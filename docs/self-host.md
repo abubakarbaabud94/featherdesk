@@ -54,6 +54,11 @@ database = "featherdesk.db"
 github_client_id = "<your Client ID>"
 ```
 
+Relative paths (`secret_key_file`, `database`) are taken from the folder of the config
+file, not from where the server was started, so a service or scheduled task finds the
+same key. If the key file is missing, the server creates a new one and says so on its
+first line of output: that is a **new server ID**.
+
 Other keys, all optional:
 
 | Key | Default | What it does |

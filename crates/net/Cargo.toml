@@ -1,6 +1,6 @@
 [package]
 name = "featherdesk-net"
-description = "featherdesk QUIC sessions with pinned certificates"
+description = "featherdesk sessions and server link over iroh"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,17 +8,21 @@ repository.workspace = true
 
 [dependencies]
 featherdesk-proto = { path = "../proto" }
+iroh = { version = "1.6", default-features = false, features = ["tls-ring"] }
 log = "0.4.35"
-pem = "3"
-quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
-rcgen = { version = "0.14.11", default-features = false, features = ["ring", "crypto", "pem"] }
+postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }
 ring = "0.17.14"
-rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "logging"] }
 serde = "1"
 sha2 = "0.11.3"
-socket2 = "0.6.5"
 spake2 = "0.4.0"
 thiserror = "2.0.21"
-postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }
 tokio = { version = "1.54.1", features = ["rt", "net", "time", "macros", "sync", "io-util"] }
-tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
+
+[features]
+# Trust a relay's self-signed certificate (iroh's test relay). Tests and
+# e2e builds only; never in a release.
+insecure-relay = ["iroh/test-utils"]
+
+[[test]]
+name = "relay"
+required-features = ["insecure-relay"]

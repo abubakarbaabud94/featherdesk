@@ -9,7 +9,9 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/abubakarbaabud94/featherdesk"
 
 [profile.release]
-opt-level = 3
+# "z": iroh makes the client 7.6 MB at level 3; "z" keeps it under the 5 MB
+# target (docs/dev/iroh-measure.md).
+opt-level = "z"
 lto = true
 codegen-units = 1
 panic = "abort"

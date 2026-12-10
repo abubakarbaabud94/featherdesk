@@ -3,23 +3,24 @@
 use featherdesk_proto::{ProtoError, decode, encode};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use iroh::endpoint::{ReadError, RecvStream, SendStream};
 use tokio::sync::Mutex;
 
 use crate::NetError;
 use crate::session::{clean_or_err, write_err};
 
 pub(crate) struct Framed {
-    send: Mutex<quinn::SendStream>,
+    send: Mutex<SendStream>,
     recv: Mutex<Reader>,
 }
 
 struct Reader {
-    stream: quinn::RecvStream,
+    stream: RecvStream,
     buf: Vec<u8>,
 }
 
 impl Framed {
-    pub(crate) fn new(send: quinn::SendStream, recv: quinn::RecvStream) -> Framed {
+    pub(crate) fn new(send: SendStream, recv: RecvStream) -> Framed {
         Framed { send: Mutex::new(send), recv: Mutex::new(Reader { stream: recv, buf: Vec::new() }) }
     }
 
@@ -44,7 +45,7 @@ impl Framed {
             match r.stream.read(&mut chunk).await {
                 Ok(Some(n)) => r.buf.extend_from_slice(&chunk[..n]),
                 Ok(None) => return Ok(None),
-                Err(quinn::ReadError::ConnectionLost(e)) => return clean_or_err(e),
+                Err(ReadError::ConnectionLost(e)) => return clean_or_err(e),
                 Err(e) => return Err(NetError::Closed(e.to_string())),
             }
         }

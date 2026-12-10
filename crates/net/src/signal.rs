@@ -1,33 +1,39 @@
-//! The app ↔ server signal link: one QUIC connection with one bi-stream of
-//! `Signal`s. The app pins the server's certificate fingerprint.
+//! The app ↔ server signal link: one iroh connection on `SIGNAL_ALPN` with
+//! one bi-stream of `Signal`s. The app dials the server's iroh ID, so the
+//! server is pinned by the handshake itself.
 
-use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::time::Duration;
 
 use featherdesk_proto::{SIGNAL_VERSION, Signal};
+use iroh::EndpointId;
+use iroh::endpoint::Connection;
 
 use crate::framed::Framed;
-use crate::{Fingerprint, Identity, LISTENER_CLOSED, NetError, Peer, SIGNAL_ALPN, client_connect, server_endpoint, session};
+use crate::session::{CLOSE_GRACE, conn_err};
+use crate::{LISTENER_CLOSED, NetConfig, NetError, Node, SIGNAL_ALPN, SecretKey, Target, other};
+
+/// How long an app waits to reach the server (handshake and Hello).
+pub const SIGNAL_WAIT: Duration = Duration::from_secs(10);
+/// How long a new app has for the handshake and Hello, on the server.
+const HANDSHAKE_WAIT: Duration = Duration::from_secs(5);
 
 pub struct SignalLink {
-    _endpoint: quinn::Endpoint,
-    conn: quinn::Connection,
+    conn: Connection,
     ctl: Framed,
-    /// Runs through a TCP tunnel (UDP was blocked).
-    pub(crate) tunnel: bool,
 }
 
 impl SignalLink {
-    pub(crate) async fn open(endpoint: quinn::Endpoint, conn: quinn::Connection) -> Result<SignalLink, NetError> {
-        let (send, recv) = conn.open_bi().await.map_err(session::conn_err)?;
-        let link = SignalLink { _endpoint: endpoint, conn, ctl: Framed::new(send, recv), tunnel: false };
+    pub(crate) async fn open(conn: Connection) -> Result<SignalLink, NetError> {
+        let (send, recv) = conn.open_bi().await.map_err(conn_err)?;
+        let link = SignalLink { conn, ctl: Framed::new(send, recv) };
         link.send(&Signal::Hello { version: SIGNAL_VERSION }).await?;
         link.expect_hello().await?;
         Ok(link)
     }
 
-    async fn accept(endpoint: quinn::Endpoint, conn: quinn::Connection) -> Result<SignalLink, NetError> {
-        let (send, recv) = conn.accept_bi().await.map_err(session::conn_err)?;
-        let link = SignalLink { _endpoint: endpoint, conn, ctl: Framed::new(send, recv), tunnel: false };
+    async fn accept(conn: Connection) -> Result<SignalLink, NetError> {
+        let (send, recv) = conn.accept_bi().await.map_err(conn_err)?;
+        let link = SignalLink { conn, ctl: Framed::new(send, recv) };
         link.expect_hello().await?;
         link.send(&Signal::Hello { version: SIGNAL_VERSION }).await?;
         Ok(link)
@@ -54,29 +60,9 @@ impl SignalLink {
         self.ctl.recv().await
     }
 
-    /// This link runs through a TCP tunnel: the app has no UDP path, so
-    /// it has no candidates and its sessions go through the TCP relay.
-    pub fn is_tunnel(&self) -> bool {
-        self.tunnel
-    }
-
-    /// The port of this app's socket (the session uses the same one).
-    pub fn local_port(&self) -> u16 {
-        self._endpoint.local_addr().map(|a| a.port()).unwrap_or(0)
-    }
-
-    pub fn remote_addr(&self) -> SocketAddr {
-        self.conn.remote_address()
-    }
-
-    /// The local address this machine uses to reach the peer (the route's
-    /// source address, not the socket's 0.0.0.0).
-    pub fn local_ip(&self) -> Option<IpAddr> {
-        let remote = self.remote_addr();
-        let bind: SocketAddr = if remote.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" }.parse().ok()?;
-        let s = UdpSocket::bind(bind).ok()?;
-        s.connect(remote).ok()?;
-        Some(s.local_addr().ok()?.ip())
+    /// The other side's iroh ID.
+    pub fn remote_id(&self) -> EndpointId {
+        self.conn.remote_id()
     }
 
     pub fn close(&self, reason: &str) {
@@ -85,58 +71,61 @@ impl SignalLink {
 
     /// Delivers what was sent (at most 1 s), then closes.
     pub async fn shutdown(&self, reason: &str) {
-        self.ctl.finish(std::time::Duration::from_secs(1)).await;
+        self.ctl.finish(Duration::from_secs(1)).await;
         self.close(reason);
+        tokio::time::sleep(CLOSE_GRACE).await;
     }
 }
 
-/// The server side: accepts apps on the signal ALPN.
+/// The server side: accepts apps on the signal ALPN only.
 pub struct SignalListener {
-    endpoint: quinn::Endpoint,
+    node: Node,
 }
 
 impl SignalListener {
-    pub fn bind(addr: SocketAddr, id: &Identity) -> Result<SignalListener, NetError> {
-        Ok(SignalListener { endpoint: server_endpoint(addr, id, SIGNAL_ALPN)? })
+    pub async fn bind(key: SecretKey, cfg: &NetConfig) -> Result<SignalListener, NetError> {
+        Ok(SignalListener { node: Node::bind(key, cfg, &[SIGNAL_ALPN]).await? })
     }
 
-    pub fn local_addr(&self) -> SocketAddr {
-        self.endpoint.local_addr().expect("bound endpoint has an address")
+    pub fn id(&self) -> EndpointId {
+        self.node.id()
     }
 
-    /// Next app that completed the handshake and Hello. Failed handshakes are
-    /// returned as errors; only `Closed("listener closed")` ends the listener.
-    /// One at a time: a server should use `incoming` and finish each apart.
-    pub async fn accept(&self) -> Result<SignalLink, NetError> {
-        self.incoming().await?.finish().await
+    pub fn local_addrs(&self) -> Vec<std::net::SocketAddr> {
+        self.node.local_addrs()
+    }
+
+    /// Waits until the server is reachable through its relay (at most
+    /// `crate::ADDR_WAIT`), so the first apps can find it.
+    pub async fn ready(&self) {
+        let _ = self.node.addr().await;
     }
 
     /// Next connection attempt, before its handshake. Only
     /// `Closed("listener closed")` is an error.
     pub async fn incoming(&self) -> Result<SignalIncoming, NetError> {
-        let incoming = self.endpoint.accept().await.ok_or_else(|| NetError::Closed(LISTENER_CLOSED.into()))?;
-        Ok(SignalIncoming { endpoint: self.endpoint.clone(), incoming })
+        let incoming = self.node.ep.accept().await.ok_or_else(|| NetError::Closed(LISTENER_CLOSED.into()))?;
+        Ok(SignalIncoming { incoming })
+    }
+
+    pub async fn close(&self) {
+        self.node.close().await;
     }
 }
 
-/// How long a new app has for the QUIC handshake and Hello.
-const HANDSHAKE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
-
 /// A connection attempt; `finish` runs its handshake and Hello.
 pub struct SignalIncoming {
-    endpoint: quinn::Endpoint,
-    incoming: quinn::Incoming,
+    incoming: iroh::endpoint::Incoming,
 }
 
 impl SignalIncoming {
     /// Handshake and Hello, within 5 s.
     pub async fn finish(self) -> Result<SignalLink, NetError> {
-        let endpoint = self.endpoint;
         let incoming = self.incoming;
         let done = async move {
-            let conn = incoming.await.map_err(session::conn_err)?;
+            let conn = incoming.await.map_err(other)?;
             let pending = conn.clone();
-            match SignalLink::accept(endpoint, conn).await {
+            match SignalLink::accept(conn).await {
                 Ok(link) => Ok(link),
                 Err(e) => {
                     pending.close(0u32.into(), b"handshake failed");
@@ -151,24 +140,17 @@ impl SignalIncoming {
     }
 }
 
-/// The app side: connects to the server whose certificate has fingerprint `server`.
-pub async fn connect_signal(addr: SocketAddr, server: Fingerprint) -> Result<SignalLink, NetError> {
-    let bind: SocketAddr = if addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" }.parse().unwrap();
-    Peer::bind(bind)?.signal(addr, server).await
-}
-
-/// A peer that completes the QUIC handshake on the signal ALPN and then says
+/// A peer that completes the handshake on the signal ALPN and then says
 /// nothing (not even Hello). For tests of the server's accept loop only.
 #[doc(hidden)]
 pub struct SilentPeer {
-    _endpoint: quinn::Endpoint,
-    _conn: quinn::Connection,
+    _node: Node,
+    _conn: Connection,
 }
 
 #[doc(hidden)]
-pub async fn connect_silent(addr: SocketAddr, server: Fingerprint) -> Result<SilentPeer, NetError> {
-    let bind: SocketAddr = if addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" }.parse().unwrap();
-    let endpoint = quinn::Endpoint::client(bind).map_err(crate::other)?;
-    let conn = client_connect(&endpoint, addr, server, SIGNAL_ALPN).await?;
-    Ok(SilentPeer { _endpoint: endpoint, _conn: conn })
+pub async fn connect_silent(server: &Target, cfg: &NetConfig) -> Result<SilentPeer, NetError> {
+    let node = Node::bind(SecretKey::generate(), cfg, &[]).await?;
+    let conn = node.ep.connect(server.addr(), SIGNAL_ALPN).await.map_err(other)?;
+    Ok(SilentPeer { _node: node, _conn: conn })
 }

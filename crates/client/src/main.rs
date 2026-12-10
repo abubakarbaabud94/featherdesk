@@ -982,10 +982,14 @@ mod session_node_tests {
         assert_eq!(addr.id, st.session_key().public());
         assert!(addr.ip_addrs().next().is_some(), "the answer tells the controller where to go: {addr:?}");
         assert_eq!(SESSION_NODES.load(Ordering::SeqCst), 0, "the session endpoint is still open");
-        // Its socket is closed: the port is free again. (A connection attempt
-        // would only fail after QUIC's 10 s idle timeout.)
-        for a in addr.ip_addrs() {
-            std::net::UdpSocket::bind(a).unwrap_or_else(|e| panic!("{a} is still bound: {e}"));
+        // Its socket is closed: the port is free again, a moment after the
+        // endpoint is dropped. (A connection attempt would only fail after
+        // QUIC's 10 s idle timeout.)
+        let free = || addr.ip_addrs().all(|a| std::net::UdpSocket::bind(a).is_ok());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !free() {
+            assert!(tokio::time::Instant::now() < deadline, "{addr:?} is still bound 2 s after the session");
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
 }

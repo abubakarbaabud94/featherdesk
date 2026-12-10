@@ -3,11 +3,10 @@
 //! The server's token is kept in `%APPDATA%\featherdesk\login.bin`,
 //! encrypted with DPAPI for the current Windows user.
 
-use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
-use featherdesk_net::{Fingerprint, Peer, SignalLink};
+use featherdesk_net::{Node, SignalLink, Target};
 use featherdesk_proto::{Profile, Signal};
 use windows::Win32::Foundation::{HLOCAL, LocalFree};
 use windows::Win32::Security::Cryptography::{
@@ -120,18 +119,10 @@ pub trait LoginUi {
 }
 
 /// A link to the server: `first` if given (a fresh one), else a new one.
-async fn open(
-    peer: &Peer,
-    first: &mut Option<SignalLink>,
-    server: SocketAddr,
-    fp: Fingerprint,
-) -> Result<SignalLink> {
+async fn open(node: &Node, first: &mut Option<SignalLink>, server: &Target) -> Result<SignalLink> {
     match first.take() {
         Some(link) => Ok(link),
-        None => peer
-            .signal(server, fp)
-            .await
-            .context("cannot reach the server"),
+        None => node.signal(server).await.context("cannot reach the server"),
     }
 }
 
@@ -139,15 +130,14 @@ async fn open(
 /// Uses `first` (a link nothing was sent on yet) before opening others.
 /// Returns the signal link (logged in) and this user's profile.
 pub async fn ensure(
-    peer: &Peer,
+    node: &Node,
     mut first: Option<SignalLink>,
-    server: SocketAddr,
-    fp: Fingerprint,
+    server: &Target,
     tokens: &TokenFile,
     ui: &impl LoginUi,
 ) -> Result<(SignalLink, Profile)> {
     if let Some(token) = tokens.load() {
-        let link = open(peer, &mut first, server, fp).await?;
+        let link = open(node, &mut first, server).await?;
         link.send(&Signal::Resume { token }).await?;
         match next(&link).await? {
             Signal::LoggedIn { token, profile } => {
@@ -159,7 +149,7 @@ pub async fn ensure(
             other => bail!("unexpected answer from the server: {other:?}"),
         }
     }
-    let link = open(peer, &mut first, server, fp).await?;
+    let link = open(node, &mut first, server).await?;
     link.send(&Signal::StartLogin).await?;
     loop {
         match next(&link).await? {
@@ -193,7 +183,7 @@ mod tests {
     use std::cell::RefCell;
     use std::sync::{Arc, Mutex};
 
-    use featherdesk_net::{Identity, SignalListener};
+    use featherdesk_net::{NetConfig, Relays, SecretKey, SignalListener};
     use featherdesk_server::github::FakeGitHub;
     use featherdesk_server::rendezvous::serve_on;
     use featherdesk_server::store::Store;
@@ -222,23 +212,18 @@ mod tests {
         dir.join("login.bin")
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn stale_token_starts_login() {
-        let id = Identity::generate();
-        let listener = SignalListener::bind("127.0.0.1:0".parse().unwrap(), &id).unwrap();
-        let addr = listener.local_addr();
-        tokio::spawn(serve_on(
-            listener,
-            Arc::new(FakeGitHub),
-            Arc::new(Mutex::new(Store::open_in_memory().unwrap())),
-            None,
-        ));
+        let cfg = NetConfig { relays: Relays::Off, lookup: false, bind: Some("127.0.0.1:0".parse().unwrap()), ..NetConfig::default() };
+        let listener = SignalListener::bind(SecretKey::generate(), &cfg).await.unwrap();
+        let target = Target { id: listener.id(), direct: Some(listener.local_addrs()[0]) };
+        tokio::spawn(serve_on(listener, Arc::new(FakeGitHub), Arc::new(Mutex::new(Store::open_in_memory().unwrap()))));
 
-        let peer = featherdesk_net::Peer::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let node = Node::bind(SecretKey::generate(), &cfg, &[]).await.unwrap();
         let tokens = TokenFile::at(temp_file("stale"));
         tokens.save(&[9; 32]).unwrap();
         let ui = Recorder::default();
-        let (_link, profile) = ensure(&peer, None, addr, id.fingerprint(), &tokens, &ui)
+        let (_link, profile) = ensure(&node, None, &target, &tokens, &ui)
             .await
             .unwrap();
         assert_eq!(profile.login, "fake-helper");
@@ -252,7 +237,7 @@ mod tests {
 
         // The saved token now resumes without a new login.
         let ui2 = Recorder::default();
-        let (_link, again) = ensure(&peer, None, addr, id.fingerprint(), &tokens, &ui2)
+        let (_link, again) = ensure(&node, None, &target, &tokens, &ui2)
             .await
             .unwrap();
         assert_eq!(again.login, "fake-helper");

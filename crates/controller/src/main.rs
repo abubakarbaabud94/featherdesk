@@ -1,9 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! featherdesk: shows and controls a client's screen.
 //!
-//! `featherdesk --server <host:port> --server-fingerprint <64 hex> [--code "<code>"]`
-//! signs in with GitHub through the server, asks the client by its session
-//! code, and once they click Allow shows their screen. `--logout` forgets
+//! `featherdesk --server <server id> [--code "<code>"]` signs in with
+//! GitHub through the server (reached through iroh by its ID), asks the
+//! client by its session code, and once they click Allow connects to them,
+//! directly or through a relay, and shows their screen. `--logout` forgets
 //! the stored login.
 
 mod connect;
@@ -14,14 +15,13 @@ mod login;
 mod start_ui;
 mod window;
 
-use std::net::SocketAddr;
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use connect::Outcome;
-use featherdesk_net::{Fingerprint, Peer, Session, builtin};
+use featherdesk_net::{NetConfig, Node, Path, SecretKey, Session, Target, builtin};
 use featherdesk_platform::windows::{D3DDevice, GpuFrame, MfDecoder, Renderer, set_dpi_aware};
 use featherdesk_platform::{Decoder, Size};
 use featherdesk_proto::{GoneReason, InputEvent, Message, MonitorInfo, MouseButton, SessionCode, VideoFrame};
@@ -33,6 +33,9 @@ use window::{Event, SendHwnd, TIMER_TITLE, WM_BLOCKED, WM_ENDED, WM_FRAMES, WM_M
 
 /// The client's latest monitor list, from the network thread to the window.
 static MONITORS: Mutex<Option<(Vec<MonitorInfo>, u8)>> = Mutex::new(None);
+
+/// How the session travels, from the network thread to the window title.
+static PATH: Mutex<Option<Path>> = Mutex::new(None);
 
 /// How often to ask again for a keyframe while waiting for one.
 const KEYFRAME_RETRY: Duration = Duration::from_millis(500);
@@ -56,13 +59,9 @@ enum StartCmd {
 }
 
 struct Args {
-    server: SocketAddr,
-    fingerprint: Fingerprint,
+    server: Target,
+    net: NetConfig,
     code: Option<SessionCode>,
-    /// Skip direct attempts and use the server's relay (tests, NAT checks).
-    force_relay: bool,
-    /// Carry everything over TCP, as when UDP is blocked (tests).
-    force_tcp: bool,
 }
 
 fn main() {
@@ -74,22 +73,23 @@ fn main() {
     }
 }
 
-const NO_SERVER: &str = "This copy of featherdesk has no server set: start it with --server <host:port> --server-fingerprint <64 hex>.";
+const NO_SERVER: &str = "This copy of featherdesk has no server set: start it with --server <server id>.";
 
-const USAGE: &str = "usage: featherdesk --server <host:port> --server-fingerprint <64 hex> [--code \"<code>\"] [--force-relay] [--force-tcp]\n       featherdesk --logout\n  --force-relay  connect through the server's relay even if a direct path works (for tests)\n  --force-tcp    carry everything over TCP, as when UDP is blocked (for tests)";
+const USAGE: &str = "usage: featherdesk --server <server id> [--code \"<code>\"]\n       featherdesk --logout";
 
 /// `None` for `--logout` (done here).
 fn parse_args() -> Result<Option<Args>> {
-    let (mut server, mut fp, mut code) = (None, None, None);
-    let (mut force_relay, mut force_tcp) = (false, false);
+    let (mut server, mut code) = (None, None);
+    let (mut force_relay, mut no_relay, mut relays) = (false, false, Vec::new());
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
-            "--server" => server = Some(args.next().context("--server needs <host:port>")?),
-            "--server-fingerprint" => fp = Some(args.next().context("--server-fingerprint needs 64 hex characters")?),
+            "--server" => server = Some(args.next().context("--server needs <server id>")?),
             "--code" => code = Some(args.next().context("--code needs the session code")?),
+            // Hidden, for tests: only relays (never direct), no relays at all, or these relays.
             "--force-relay" => force_relay = true,
-            "--force-tcp" => force_tcp = true,
+            "--no-relay" => no_relay = true,
+            "--relay" => relays.push(args.next().context("--relay needs <url>")?),
             "--logout" => {
                 TokenFile::default_location()?.delete();
                 println!("logged out");
@@ -102,12 +102,12 @@ fn parse_args() -> Result<Option<Args>> {
             other => bail!("unknown argument: {other}\n{USAGE}"),
         }
     }
-    let (server, fp) = builtin::pick_pair(server, fp, (builtin::SERVER, builtin::SERVER_FINGERPRINT))
-        .map_err(anyhow::Error::msg)?
-        .context(NO_SERVER)?;
-    let server = builtin::resolve_v4(&server).with_context(|| format!("bad server address: {server}"))?;
+    let server = builtin::pick_server(server, builtin::SERVER).context(NO_SERVER)?;
+    let server: Target = server.parse().map_err(|_| anyhow::anyhow!("bad server ID: {server} (expected the ID the server prints)"))?;
+    let mut net = builtin::net_config(no_relay, &relays).map_err(anyhow::Error::msg)?;
+    net.relay_only = force_relay;
     let code = code.map(|c| c.parse::<SessionCode>().with_context(|| format!("bad code: {c}"))).transpose()?;
-    Ok(Some(Args { server, fingerprint: fp.parse().context("bad --server-fingerprint")?, code, force_relay, force_tcp }))
+    Ok(Some(Args { server, net, code }))
 }
 
 fn client(hwnd: windows::Win32::Foundation::HWND) -> Size {
@@ -140,14 +140,20 @@ fn run() -> Result<()> {
         std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
             rt.block_on(async move {
-                let session = match start_phase(&args, start, start_rx).await {
+                let (node, session) = match start_phase(&args, start, start_rx).await {
                     Ok(Some(s)) => s,
                     Ok(None) => return,
                     Err(e) => return start.failed(format!("{e:#}")),
                 };
+                *PATH.lock().unwrap() = Some(session.path());
                 start.ready();
                 let Ok(hwnd) = viewer_rx.await else { return };
-                let reason = network(session, frame_tx, cmd_tx, cmd_rx, hwnd).await;
+                let began = Instant::now();
+                let reason = network(&session, frame_tx, cmd_tx, cmd_rx, hwnd).await;
+                // The server no longer knows how the session went; the log here does.
+                log::info!("session ended: {} s, {}", began.elapsed().as_secs(), connect::path_text(session.path()));
+                drop(session);
+                node.close().await;
                 *ended.lock().unwrap() = reason;
                 window::post(hwnd, WM_ENDED);
             });
@@ -202,7 +208,10 @@ fn run() -> Result<()> {
         return Ok(());
     };
 
-    let title = format!("featherdesk — {peer}");
+    let title = match *PATH.lock().unwrap() {
+        Some(Path::Relay) => format!("featherdesk — {peer} (through a relay)"),
+        _ => format!("featherdesk — {peer}"),
+    };
     let hwnd = window::create(&title, 1280, 720)?;
     let hook = hook::install(hwnd)?;
     let (w, h) = window::client_size(hwnd);
@@ -295,19 +304,18 @@ fn outcome_text(o: &Outcome) -> String {
 }
 
 /// Signs in, then asks for codes until one is allowed and connected.
-/// `None` when the start window closed first.
-async fn start_phase(args: &Args, start: StartHandle, mut cmds: UnboundedReceiver<StartCmd>) -> Result<Option<Session>> {
+/// `None` when the start window closed first. The node is this process's
+/// one endpoint (server link and session); keep it while the session runs.
+async fn start_phase(args: &Args, start: StartHandle, mut cmds: UnboundedReceiver<StartCmd>) -> Result<Option<(Node, Session)>> {
     let tokens = TokenFile::default_location()?;
     start.status("Signing in…", true);
-    // One socket for the server link and the session (see `Peer`), or a
-    // TCP tunnel when UDP does not reach the server.
-    let (peer, link) = Peer::reach(args.server, args.fingerprint, args.force_tcp).await.context("cannot reach the server")?;
+    let node = Node::bind(SecretKey::generate(), &args.net, &[]).await.context("cannot start networking")?;
+    let link = node.signal(&args.server).await.context("cannot reach the server")?;
     let mut fresh = Some(link);
-    let server = connect::ServerAddr { addr: args.server, fp: args.fingerprint };
     let mut first = args.code;
     'login: loop {
         start.status("Signing in…", true);
-        let (link, profile) = login::ensure(&peer, fresh.take(), args.server, args.fingerprint, &tokens, &start).await?;
+        let (link, profile) = login::ensure(&node, fresh.take(), &args.server, &tokens, &start).await?;
         log::info!("signed in as @{}", profile.login);
         start.update(StartUpdate::SignedIn(profile.login.clone()));
         loop {
@@ -324,7 +332,7 @@ async fn start_phase(args: &Args, start: StartHandle, mut cmds: UnboundedReceive
                 },
             };
             start.status("Waiting for them to click Allow…", true);
-            let asking = connect::run(&link, code);
+            let asking = connect::run(&link, code, node.id());
             tokio::pin!(asking);
             let outcome = loop {
                 tokio::select! {
@@ -333,11 +341,10 @@ async fn start_phase(args: &Args, start: StartHandle, mut cmds: UnboundedReceive
                 }
             };
             match outcome {
-                Outcome::Allowed { addrs, relay, client_fp, auth } => {
+                Outcome::Allowed { client, auth } => {
                     start.status("Connecting…", true);
-                    let status = |s: &str| start.status(s, true);
-                    match connect::establish(&peer, &server, &addrs, relay, client_fp, &auth, args.force_relay, &status).await {
-                        Ok((session, _path)) => return Ok(Some(session)),
+                    match connect::establish(&node, client, &auth).await {
+                        Ok(session) => return Ok(Some((node, session))),
                         Err(e) => start.status(&format!("{e:#}"), false),
                     }
                 }
@@ -433,7 +440,7 @@ impl Ui {
 
 /// Runs the session. Returns None when it ended on purpose, Some(reason) otherwise.
 async fn network(
-    session: Session,
+    session: &Session,
     frames: SyncSender<VideoFrame>,
     cmd_tx: UnboundedSender<Command>,
     mut cmd_rx: UnboundedReceiver<Command>,

@@ -22,6 +22,8 @@ windows = { version = "0.101.0", features = ["Win32_Foundation", "Win32_UI_Windo
 
 [dev-dependencies]
 featherdesk-server = { path = "../server", features = ["fake-github"] }
+featherdesk-net = { path = "../net", features = ["insecure-relay"] }
+iroh = { version = "1.6", default-features = false, features = ["tls-ring", "test-utils"] }
 
 [build-dependencies]
 embed-resource = "3"

@@ -13,7 +13,6 @@ log = "0.4.35"
 postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }
 ring = "0.17.14"
 serde = "1"
-sha2 = "0.11.3"
 spake2 = "0.4.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt", "net", "time", "macros", "sync", "io-util"] }

@@ -4,7 +4,6 @@
 
 pub mod builtin;
 mod framed;
-mod identity;
 mod node;
 mod pake;
 mod secret;
@@ -13,7 +12,6 @@ mod signal;
 
 use std::time::Duration;
 
-pub use identity::{BadFingerprint, Fingerprint};
 pub use iroh::{EndpointAddr, EndpointId, RelayUrl, SecretKey};
 pub use node::{ADDR_WAIT, BadTarget, NetConfig, Node, Relays, SESSION_WAIT, Target, decode_addr, encode_addr};
 pub use pake::{ClientPending, ControllerPake, PakeError, PakeKeys, client_respond};
